@@ -103,20 +103,3 @@ def plan_times(schedule, busy, count, now):
             "Élargissez la plage horaire ou réduisez la durée des entretiens."
         )
     return times
-
-
-def validator_intervals(distribution, user_id):
-    """Busy intervals of a validator inside one referential workspace."""
-    item = (distribution.get("validators") or {}).get(user_id)
-    if not item:
-        return []
-    slots = item.get("slots") or {}
-    intervals = []
-    for value in slots.values():
-        start = datetime.fromisoformat(value["at"])
-        intervals.append((start, start + timedelta(minutes=value["minutes"])))
-    legacy = [candidate for candidate in item.get("candidates", []) if candidate not in slots]
-    if legacy and distribution.get("starts_at"):
-        start = datetime.fromisoformat(distribution["starts_at"])
-        intervals.append((start, start + timedelta(minutes=LEGACY_MINUTES * len(legacy))))
-    return intervals

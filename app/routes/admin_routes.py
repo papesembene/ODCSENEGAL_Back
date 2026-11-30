@@ -2,6 +2,7 @@ import re
 import secrets
 import string
 
+from bson import ObjectId
 from mongoengine import NotUniqueError
 
 from flask import Blueprint, jsonify, request, current_app, g
@@ -19,7 +20,7 @@ from app.services.admin_credentials_email_service import (
 )
 from app.models.user import User
 from app.models.bootcamp import Bootcamp
-from app.models.interview import InterviewCampaign, InterviewSlot
+from app.models.interview import InterviewCampaign, InterviewEvaluation, InterviewSlot
 from app.services.interviews.member_roles import member_roles, role_query
 from app.services.trainings.catalog import get_catalog
 from app.utils.auth_decorators import admin_required
@@ -664,10 +665,10 @@ def update_interview_member(member_id):
             formations = _member_formations(data["formations"], roles) if "formations" in data else profile_data.get("interview_formations", [])
             if set(roles) - set(member_roles(profile_data)) & {"validator", "coach"} and not formations:
                 raise BadRequest("Sélectionnez au moins un référentiel pour ce rôle.")
+            assigned_workspaces = InterviewEvaluation.objects(validator_id=str(user.id)).distinct("campaign_id")
             assignments = InterviewCampaign.objects(
-                referential_key__ne=None,
-                __raw__={f"distribution.validators.{user.id}.candidates.0": {"$exists": True}},
-            ).distinct("formation")
+                referential_key__ne=None, id__in=[value for value in assigned_workspaces if ObjectId.is_valid(value)],
+            ).distinct("formation") if assigned_workspaces else []
             if assignments and ("validator" not in roles or set(assignments) - set(formations)):
                 raise BadRequest("Ce validateur a déjà des candidats dans un des référentiels retirés.")
             coached = Bootcamp.objects(coach_ids=str(user.id), status__ne="submitted").distinct("formation")

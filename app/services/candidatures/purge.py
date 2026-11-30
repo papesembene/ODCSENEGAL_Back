@@ -1,6 +1,6 @@
 """Remove every interview and Bootcamp trace of a deleted candidature.
 
-Without this, a deleted candidate would stay counted in a validator's assignments, keep an evaluation,
+Without this, a deleted candidate would keep an evaluation (which also holds the validator assignment),
 a place in the pre-selection or a Bootcamp, and could still receive a queued e-mail.
 """
 
@@ -17,34 +17,15 @@ def purge_candidate_traces(candidate_id):
     removed["emails"] = EmailJob.objects(candidate_id=candidate_id, status__in=["pending", "sending", "failed"]).update(
         set__status="cancelled", unset__payload=1,
     )
-    workspaces = InterviewCampaign.objects(__raw__={"$or": [
-        {"distribution.validators": {"$exists": True}}, {"preselection.selected": candidate_id},
-    ]})
-    for workspace in workspaces:
-        distribution = workspace.distribution or {}
-        changed = False
-        for item in (distribution.get("validators") or {}).values():
-            if candidate_id in item.get("candidates", []):
-                item["candidates"].remove(candidate_id)
-                (item.get("slots") or {}).pop(candidate_id, None)
-                changed = True
+    # Assignments live on the evaluations deleted above; only the pre-selection still lists candidates.
+    for workspace in InterviewCampaign.objects(preselection__selected=candidate_id):
         selection = workspace.preselection or {}
-        if candidate_id in selection.get("selected", []):
-            selection["selected"] = [value for value in selection["selected"] if value != candidate_id]
-            tie = selection.get("tie")
-            if tie:
-                tie["candidates"] = [value for value in tie["candidates"] if value != candidate_id]
-                tie["selected"] = [value for value in tie["selected"] if value != candidate_id]
-            selection.pop("fingerprint", None)
-        else:
-            selection = None
-        updates = {}
-        if changed:
-            distribution["revision"] = distribution.get("revision", 0) + 1
-            updates["set__distribution"] = distribution
-        if selection is not None:
-            selection["revision"] = selection.get("revision", 0) + 1
-            updates["set__preselection"] = selection
-        if updates:
-            InterviewCampaign.objects(id=workspace.id).update_one(**updates)
+        selection["selected"] = [value for value in selection.get("selected", []) if value != candidate_id]
+        tie = selection.get("tie")
+        if tie:
+            tie["candidates"] = [value for value in tie["candidates"] if value != candidate_id]
+            tie["selected"] = [value for value in tie["selected"] if value != candidate_id]
+        selection.pop("fingerprint", None)
+        selection["revision"] = selection.get("revision", 0) + 1
+        InterviewCampaign.objects(id=workspace.id).update_one(set__preselection=selection)
     return removed

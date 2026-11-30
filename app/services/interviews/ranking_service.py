@@ -13,6 +13,7 @@ from mongoengine import Q
 
 from app.models.interview import InterviewCampaign, InterviewEvaluation
 from app.services.interviews.exceptions import InterviewConflictError, InterviewValidationError
+from app.services.interviews import assignments
 from app.services.interviews.referential_service import ReferentialInterviews
 
 
@@ -55,8 +56,7 @@ class InterviewRankingService:
     def _rows(workspace):
         """Validated interviews sorted by global score, plus counts of the interviews still pending."""
         workspace_id = str(workspace.id)
-        assigned = {candidate: user_id for user_id, item in workspace.distribution.get("validators", {}).items()
-                    for candidate in item["candidates"]}
+        assigned = assignments.assignment_map(workspace_id)
         names = ReferentialInterviews._validators(include_inactive=True)
         rows, pending, absent = [], 0, 0
         for evaluation in InterviewEvaluation.objects(campaign_id=workspace_id).only(

@@ -5,7 +5,7 @@ from app.services.interviews.exceptions import InterviewValidationError
 from app.services.interviews.questionnaire import (
     config_weights, default_config, generate_questions, grade_answers, normalize_config, question_groups,
 )
-from app.services.interviews.scheduling import normalize_schedule, plan_times, validator_intervals
+from app.services.interviews.scheduling import normalize_schedule, plan_times
 
 
 def schedule(**changes):
@@ -54,17 +54,6 @@ class InterviewSchedulingTest(unittest.TestCase):
         ):
             with self.subTest(changes=changes), self.assertRaises(InterviewValidationError):
                 schedule(**changes)
-
-    def test_validator_intervals_include_individual_and_legacy_shared_times(self):
-        distribution = {"starts_at": "2035-12-01T10:00", "validators": {"v1": {
-            "candidates": ["a", "b", "c"], "slots": {"c": {"at": "2035-12-02T09:00", "minutes": 15}},
-        }}}
-        self.assertEqual([
-            (datetime(2035, 12, 2, 9), datetime(2035, 12, 2, 9, 15)),
-            (datetime(2035, 12, 1, 10), datetime(2035, 12, 1, 10, 20)),
-        ], validator_intervals(distribution, "v1"))
-        self.assertEqual([], validator_intervals(distribution, "other"))
-
 
 def bank(topics):
     rows = []

@@ -136,6 +136,8 @@ class InterviewEvaluation(Document):
     validator_review = DictField(default=dict)
     motivation_review = DictField(default=dict)
     questionnaire = DictField(default=dict)
+    # Validator of a direct (referential) interview: the source of truth for assignments.
+    validator_id = StringField()
     scheduled_at = DateTimeField()
     scheduled_minutes = IntField()
     interview_progress_status = StringField(
@@ -166,6 +168,8 @@ class InterviewEvaluation(Document):
         "collection": "interview_evaluations",
         "indexes": [
             {"fields": ["campaign_id", "candidature_id"], "unique": True},
+            {"fields": ["campaign_id", "validator_id"]},
+            {"fields": ["validator_id", "scheduled_at"]},
             "campaign_id",
             "slot_id",
             "final_status",

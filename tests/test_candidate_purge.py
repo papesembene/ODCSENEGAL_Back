@@ -26,15 +26,12 @@ class CandidatePurgeTest(unittest.TestCase):
         gone, kept = str(ObjectId()), str(ObjectId())
         workspace = InterviewCampaign(
             name="Data", formation="dev-data", referential_key="dev-data:x", candidature_campaign_id=str(ObjectId()),
-            distribution={"revision": 4, "starts_at": "2035-12-03T09:00", "validators": {"v1": {
-                "slot_id": str(ObjectId()), "teams_url": "https://teams.microsoft.com/l/x", "candidates": [gone, kept],
-                "slots": {gone: {"at": "2035-12-03T09:00", "minutes": 15}, kept: {"at": "2035-12-03T09:15", "minutes": 15}},
-            }}},
+            distribution={"revision": 4, "validators": {"v1": {"slot_id": str(ObjectId()), "teams_url": "https://teams.microsoft.com/l/x"}}},
             preselection={"status": "draft", "revision": 2, "selected": [gone, kept], "fingerprint": [[gone, 70], [kept, 70]],
                           "tie": {"score": 70, "candidates": [gone, kept], "selected": [gone], "places": 1}},
         ).save()
         for candidate in (gone, kept):
-            InterviewEvaluation(campaign_id=str(workspace.id), candidature_id=candidate).save()
+            InterviewEvaluation(campaign_id=str(workspace.id), candidature_id=candidate, validator_id="v1").save()
             BootcampParticipant(bootcamp_id="b1", candidature_campaign_id="c1", formation="dev-data", candidate_id=candidate).save()
         EmailJob(dedup_key="pending", batch_key="b", kind="interview_invitation", candidate_id=gone, status="pending", payload={"email": "x@example.com"}).save()
         EmailJob(dedup_key="sent", batch_key="b", kind="interview_invitation", candidate_id=gone, status="sent").save()
@@ -42,16 +39,13 @@ class CandidatePurgeTest(unittest.TestCase):
         purge_candidate_traces(gone)
 
         workspace.reload()
-        item = workspace.distribution["validators"]["v1"]
-        self.assertEqual(([kept], [kept], 5), (item["candidates"], list(item["slots"]), workspace.distribution["revision"]))
         self.assertEqual(([kept], [kept], [], 3), (workspace.preselection["selected"], workspace.preselection["tie"]["candidates"],
                                                    workspace.preselection["tie"]["selected"], workspace.preselection["revision"]))
         self.assertNotIn("fingerprint", workspace.preselection)
-        self.assertEqual([kept], [row.candidature_id for row in InterviewEvaluation.objects])
+        self.assertEqual([kept], [row.candidature_id for row in InterviewEvaluation.objects(validator_id="v1")])
         self.assertEqual([kept], [row.candidate_id for row in BootcampParticipant.objects])
         self.assertEqual("cancelled", EmailJob.objects(dedup_key="pending").get().status)
         self.assertEqual("sent", EmailJob.objects(dedup_key="sent").get().status)
-
 
 if __name__ == "__main__":
     unittest.main()
