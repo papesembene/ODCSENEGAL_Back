@@ -127,5 +127,39 @@ class InterviewRankingIntegrationTest(unittest.TestCase):
         self.assertFalse(refreshed["stale"])
 
 
+    def test_late_interview_is_flagged_and_preselection_can_be_reopened(self):
+        from datetime import date
+        from app.models.bootcamp import Bootcamp, BootcampParticipant
+
+        Bootcamp.drop_collection()
+        BootcampParticipant.drop_collection()
+        self.service.preselect("dev-data", {"count": 1, "revision": 0}, self.admin)
+        self.service.validate("dev-data", {"confirmed": True, "revision": 1}, self.admin)
+        draft = Bootcamp(title="B1", formation="dev-data", candidature_campaign_id=str(self.source.id),
+                         interview_campaign_id=str(self.workspace.id), start_date=date(2035, 1, 1), end_date=date(2035, 1, 5)).save()
+        BootcampParticipant(bootcamp_id=str(draft.id), candidature_campaign_id=str(self.source.id), formation="dev-data",
+                            candidate_id=self.ids["Ba"]).save()
+        # Ka's interview is validated after the pre-selection, with the best score.
+        InterviewEvaluation.objects(candidature_id=self.ids["Ka"]).update_one(
+            set__questionnaire={"status": "validated", "revision": 4, "scores": {"global": 99}},
+        )
+        ranking = self.service.get("dev-data")
+        self.assertTrue(ranking["changed_since_validation"])
+        self.assertEqual([self.ids["Ka"]], ranking["late"])
+        self.assertEqual("late", next(row["preselection"] for row in ranking["rows"] if row["candidate_id"] == self.ids["Ka"]))
+
+        launched = Bootcamp(title="Lancé", formation="dev-data", candidature_campaign_id=str(self.source.id), status="launched",
+                            interview_campaign_id=str(self.workspace.id), start_date=date(2035, 1, 1), end_date=date(2035, 1, 5)).save()
+        with self.assertRaisesRegex(InterviewConflictError, "Lancé"):
+            self.service.reopen("dev-data", {"confirmed": True, "revision": 2}, self.admin)
+        launched.delete()
+        reopened = self.service.reopen("dev-data", {"confirmed": True, "revision": 2}, self.admin)
+        self.assertEqual(("draft", True), (reopened["preselection"]["status"], reopened["stale"]))
+        self.service.preselect("dev-data", {"count": 1, "revision": 3}, self.admin)
+        final = self.service.validate("dev-data", {"confirmed": True, "revision": 4}, self.admin)
+        self.assertEqual(([self.ids["Ka"]], []), (final["preselection"]["selected"], final["late"]))
+        self.assertEqual(["select", "validate", "reopen", "select", "validate"], [event["action"] for event in final["preselection"]["history"]])
+        self.assertEqual(0, BootcampParticipant.objects(candidate_id=self.ids["Ba"]).count())
+
 if __name__ == "__main__":
     unittest.main()

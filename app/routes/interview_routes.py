@@ -102,7 +102,7 @@ def manage_referential_ranking(formation):
             payload = request.get_json(silent=True)
             action = payload.get("action") if isinstance(payload, dict) else None
             operations = {"preselect": ranking_service.preselect, "replace": ranking_service.replace,
-                          "validate": ranking_service.validate}
+                          "validate": ranking_service.validate, "reopen": ranking_service.reopen}
             if action not in operations:
                 raise InterviewValidationError("Action inconnue.")
             data = operations[action](formation, payload, g.current_admin)

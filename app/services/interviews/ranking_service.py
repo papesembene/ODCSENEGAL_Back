@@ -101,10 +101,15 @@ class InterviewRankingService:
         selected = set(selection.get("selected", []))
         tie = selection.get("tie") or {}
         tied = set(tie.get("candidates", []))
+        validated = selection.get("status") == "validated"
+        # Interviews validated after the pre-selection was frozen are not part of it: say so instead of "not selected".
+        known = {item[0] for item in selection.get("fingerprint") or []}
         for row in rows:
             candidate = row["candidate_id"]
             if not selection.get("selected"):
                 row["preselection"] = None
+            elif validated and known and candidate not in known:
+                row["preselection"] = "late"
             elif candidate in tied:
                 row["preselection"] = "tie_selected" if candidate in selected else "tie_not_selected"
             else:
@@ -114,8 +119,31 @@ class InterviewRankingService:
             "formation": training["code"], "title": training["title"], "workspace_id": str(workspace.id),
             "rows": rows, "evaluated": len(rows), "pending": pending, "absent": absent,
             "preselection": {key: value for key, value in selection.items() if key != "fingerprint"},
-            "stale": stale and selection.get("status") != "validated",
+            "stale": stale and not validated,
+            "changed_since_validation": stale and validated,
+            "late": [row["candidate_id"] for row in rows if row["preselection"] == "late"],
         }
+
+    def reopen(self, formation, data, admin):
+        """Unfreeze a validated pre-selection so it can be recalculated, as long as no Bootcamp has been launched."""
+        from app.models.bootcamp import Bootcamp
+
+        if not isinstance(data, dict) or data.get("confirmed") is not True:
+            raise InterviewValidationError("Confirmez la réouverture de la présélection.")
+        workspace, _ = self._workspace(formation, data.get("campaign_id"))
+        selection = dict(workspace.preselection or {})
+        if selection.get("status") != "validated":
+            raise InterviewConflictError("La présélection n’est pas validée.")
+        launched = Bootcamp.objects(interview_campaign_id=str(workspace.id), status__ne="draft").first()
+        if launched:
+            raise InterviewConflictError(f"Le Bootcamp « {launched.title} » est déjà lancé : la présélection ne peut plus être rouverte.")
+        now = datetime.utcnow().isoformat() + "Z"
+        selection.update(status="draft")
+        selection.pop("validated_at", None)
+        selection.pop("validated_by", None)
+        selection["history"] = [*selection.get("history", []), {"at": now, "by": _actor(admin), "action": "reopen"}]
+        self._save(workspace, data.get("revision"), selection)
+        return self.get(formation, data.get("campaign_id"))
 
     @staticmethod
     def _save(workspace, revision, selection):
@@ -203,7 +231,17 @@ class InterviewRankingService:
             "at": now, "by": actor, "action": "validate", "selected": len(selection["selected"]),
         }]
         self._save(workspace, data.get("revision"), selection)
+        self._drop_unselected_participants(workspace, selection["selected"])
         return self.get(formation, data.get("campaign_id"))
+
+    @staticmethod
+    def _drop_unselected_participants(workspace, selected):
+        """After a recalculation, draft Bootcamps keep only candidates still pre-selected."""
+        from app.models.bootcamp import Bootcamp, BootcampParticipant
+
+        drafts = [str(item.id) for item in Bootcamp.objects(interview_campaign_id=str(workspace.id), status="draft").only("id")]
+        if drafts:
+            BootcampParticipant.objects(bootcamp_id__in=drafts, candidate_id__nin=list(selected)).delete()
 
     @staticmethod
     def is_validated(campaign_id):
