@@ -324,6 +324,30 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             self.assertEqual(0, InterviewEvaluation.objects(candidature_id=pending).count())
             self.assertEqual([None], [row["validator"] for row in self.get("referentials/dev-data?group=unassigned").json["data"]["candidates"]])
 
+            # A candidate already invited can be moved once the admin confirms a new invitation.
+            revision = self.get("referentials/dev-data").json["data"]["revision"]
+            sent_evaluation = InterviewEvaluation.objects(candidature_id=sent.candidate_id).get()
+            other = sent_evaluation.validator_id  # same validator, new time: the validator counts checked below stay unchanged
+            self.assertEqual(409, action("reassign", revision=revision, candidate_id=sent.candidate_id, validator_id=None).status_code)
+            moved = action("reassign", revision=revision, candidate_id=sent.candidate_id, validator_id=other,
+                           at="2035-12-05T11:00", reconvene=True)
+            self.assertEqual(200, moved.status_code, moved.json)
+            self.assertTrue(moved.json["data"]["reconvened"])
+            self.assertEqual((other, datetime(2035, 12, 5, 11)), (sent_evaluation.reload().validator_id, sent_evaluation.scheduled_at))
+            update = EmailJob.objects(kind="interview_invitation", candidate_id=sent.candidate_id, status="pending").get()
+            self.assertTrue(update.payload["updated"])
+            recipients, subject, message = InterviewInvitationOutbox.prepare(update, datetime.utcnow())
+            self.assertIn("Modification", subject)
+            self.assertIn("05/12/2035 à 11h00", message)
+            self.assertIn("ne plus tenir compte", message)
+            # An invitation queued before a move is never sent with its outdated time.
+            waiting = EmailJob.objects(kind="interview_invitation", status="pending", candidate_id__ne=sent.candidate_id).first()
+            if waiting:
+                waiting_evaluation = InterviewEvaluation.objects(candidature_id=waiting.candidate_id).get()
+                InterviewEvaluation.objects(id=waiting_evaluation.id).update_one(set__scheduled_at=datetime(2035, 12, 6, 9))
+                self.assertIsNone(InterviewInvitationOutbox.prepare(waiting, datetime.utcnow()))
+                InterviewEvaluation.objects(id=waiting_evaluation.id).update_one(set__scheduled_at=waiting_evaluation.scheduled_at)
+
             now = datetime.utcnow()
             newer = CandidatureCampaign(
                 title="Nouvelle promotion", formation="all", status="published",
@@ -393,7 +417,8 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
         self.assertEqual(2, direct["planned"] + direct["convened"])
         self.assertEqual((0, 0, 0), (direct["draft"], direct["validated"], direct["absent"]))
         self.assertEqual((1, 2), (len(listing["data"]), listing["pagination"]["total"]))
-        self.assertEqual("2035-12-03T09:00:00", listing["data"][0]["scheduled_at"])
+        earliest = min(row.scheduled_at for row in InterviewEvaluation.objects(validator_id=validators[0], scheduled_at__ne=None))
+        self.assertEqual(earliest.isoformat(), listing["data"][0]["scheduled_at"])
         self.assertEqual(direct["planned"], planned_only["pagination"]["total"])
         self.assertEqual(direct["convened"] == 1 and listing["data"][0]["candidature_id"] == sent.candidate_id,
                          listing["data"][0]["invitation_sent"])

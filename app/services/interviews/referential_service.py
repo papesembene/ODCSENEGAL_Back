@@ -376,7 +376,7 @@ class ReferentialInterviews:
             raise InterviewValidationError("Ce lien est déjà attribué à un autre validateur.")
         assigned_ids = assignments.validator_candidates(str(workspace.id), user_id)
         if assigned_ids and EmailJob.objects(
-            kind=INVITATION_KIND, batch_key=str(workspace.id), candidate_id__in=assigned_ids,
+            kind=INVITATION_KIND, batch_key=str(workspace.id), candidate_id__in=assigned_ids, status__ne="cancelled",
         ).first():
             raise InterviewConflictError("Des convocations avec l’ancien lien sont déjà parties : le lien de ce validateur ne peut plus être modifié.")
         item["teams_url"] = url
@@ -398,7 +398,12 @@ class ReferentialInterviews:
         return outbox.enqueue(workspace, training["title"])
 
     def reassign(self, formation, data):
-        """Manually move one candidate to a validator (or back to unassigned) before the invitation leaves."""
+        """Manually move one candidate to a validator (or back to unassigned).
+
+        A candidate already invited can still be moved while the interview has not started, if the admin
+        confirms it (reconvene=true): the previous invitation is cancelled if not delivered yet and a new one,
+        flagged as an update, is queued with the new time and the new validator's Teams link.
+        """
         if not isinstance(data, dict):
             raise InterviewValidationError("Affectation invalide.")
         workspace, training, source = self._workspace(formation, campaign_id=data.get("campaign_id"))
@@ -411,8 +416,12 @@ class ReferentialInterviews:
         if not isinstance(candidate_id, str) or candidate_id not in {str(item.id) for item in self._eligible(training, str(source.id))}:
             raise InterviewValidationError("Ce candidat n’est pas éligible dans cette campagne.")
         workspace_id = str(workspace.id)
-        if EmailJob.objects(kind=INVITATION_KIND, batch_key=workspace_id, candidate_id=candidate_id).first():
-            raise InterviewConflictError("La convocation de ce candidat est déjà envoyée ou en cours d’envoi : il ne peut plus être déplacé.")
+        invited = EmailJob.objects(kind=INVITATION_KIND, batch_key=workspace_id, candidate_id=candidate_id,
+                                   status__ne="cancelled").first() is not None
+        if invited and data.get("validator_id") is None:
+            raise InterviewConflictError("Ce candidat est déjà convoqué : déplacez-le vers un autre horaire ou excluez-le du processus.")
+        if invited and data.get("reconvene") is not True:
+            raise InterviewConflictError("Ce candidat est déjà convoqué : confirmez l’envoi d’une nouvelle convocation pour le déplacer.")
         evaluation = InterviewEvaluation.objects(campaign_id=workspace_id, candidature_id=candidate_id).first()
         if evaluation and evaluation.questionnaire.get("status"):
             raise InterviewConflictError("L’entretien de ce candidat a déjà commencé.")
@@ -455,8 +464,10 @@ class ReferentialInterviews:
                 evaluation.delete()
         else:
             assignments.assign(workspace, target_id, target, [(candidate_id, at, duration)])
+            if invited:
+                InterviewInvitationOutbox().reconvene(workspace, training["title"], candidate_id, target, at, duration)
         return {
-            "candidate_id": candidate_id, "validator_id": target_id,
+            "candidate_id": candidate_id, "validator_id": target_id, "reconvened": invited,
             "at": at.isoformat(timespec="minutes") if target_id is not None else None,
         }
 
@@ -508,7 +519,10 @@ class ReferentialInterviews:
             "id", "candidature_id", "questionnaire", "interview_progress_status", "final_status", "scheduled_at",
         )} if workspace and ids else {}
         jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key=workspace_id) if workspace else None
-        emails = {job.candidate_id: job.status for job in jobs.filter(candidate_id__in=ids).only("candidate_id", "status")} if workspace and ids else {}
+        # A moved candidate has several invitations: the most recent one gives the current status.
+        emails = {job.candidate_id: job.status for job in jobs.filter(candidate_id__in=ids, status__ne="cancelled").order_by("created_at").only(
+            "candidate_id", "status",
+        )} if workspace and ids else {}
         records = []
         for candidate in candidates:
             candidate_id = str(candidate.id)
@@ -615,23 +629,50 @@ class InterviewInvitationOutbox(EmailOutbox):
                 self._insert_jobs(EmailJob._get_collection(), operations)
         return self.summarize(jobs)
 
+    def reconvene(self, workspace, title, candidate_id, item, at, minutes):
+        """Cancel undelivered invitations of a moved candidate and queue a new one marked as an update."""
+        workspace_id = str(workspace.id)
+        EmailJob.objects(kind=INVITATION_KIND, batch_key=workspace_id, candidate_id=candidate_id,
+                         status__in=["pending", "failed"]).update(set__status="cancelled", unset__payload=1)
+        candidate = Candidature.objects(id=candidate_id).only("email").first()
+        if not candidate:
+            return
+        starts_at = at.isoformat(timespec="minutes")
+        key = sha256(f"interview:{workspace_id}:{candidate_id}:{starts_at}:{item['teams_url']}".encode()).hexdigest()
+        now = self.now()
+        EmailJob._get_collection().update_one({"dedup_key": key}, {"$setOnInsert": {
+            "dedup_key": key, "batch_key": workspace_id, "kind": INVITATION_KIND, "candidate_id": candidate_id,
+            "status": "pending", "attempts": 0, "created_at": now, "next_attempt_at": now,
+            "payload": {"email": candidate.email, "teams_url": item["teams_url"], "starts_at": starts_at,
+                        "minutes": minutes, "formation": title, "updated": True},
+        }}, upsert=True)
+
     @staticmethod
     def prepare(job, _now):
         candidate = Candidature.objects(id=job.candidate_id, status__ne="rejected").only("first_name", "last_name", "email").first()
         if not candidate or candidate.email != job.payload.get("email"):
             return None
+        evaluation = InterviewEvaluation.objects(campaign_id=job.batch_key, candidature_id=job.candidate_id).only("scheduled_at").first()
+        if evaluation and evaluation.scheduled_at and evaluation.scheduled_at.isoformat(timespec="minutes") != job.payload["starts_at"]:
+            return None  # The candidate was moved since this invitation was queued: never send an outdated time.
         name = escape(f"{candidate.first_name} {candidate.last_name}")
         team = escape(_teams_url(job.payload["teams_url"]), quote=True)
         date = datetime.fromisoformat(job.payload["starts_at"]).strftime("%d/%m/%Y à %Hh%M")
         formation = escape(job.payload["formation"])
         minutes = int(job.payload.get("minutes") or LEGACY_MINUTES)
-        html = (f"<p>Bonjour {name},</p><p>Votre entretien pour le référentiel {formation} est prévu le {date}, heure de Dakar.</p>"
+        updated = bool(job.payload.get("updated"))
+        intro = (f"<p>Votre convocation a été modifiée : votre entretien pour le référentiel {formation} est désormais prévu le {date}, "
+                 "heure de Dakar. Merci de ne plus tenir compte de la convocation précédente.</p>") if updated else \
+            f"<p>Votre entretien pour le référentiel {formation} est prévu le {date}, heure de Dakar.</p>"
+        html = (f"<p>Bonjour {name},</p>{intro}"
                 f"<p>Durée prévue : {minutes} minutes.</p>"
                 f'<p><a href="{team}">Rejoindre la réunion Microsoft Teams</a></p>'
                 "<p>Connectez-vous quelques minutes avant l’heure indiquée et patientez dans la salle d’attente : votre validateur vous admettra à votre tour. "
                 "Prévoyez une connexion stable, un micro et une pièce calme.</p>"
                 "<p>Orange Digital Center Sénégal</p>")
-        return [candidate.email], "Convocation à un entretien – Orange Digital Center", html
+        subject = "Modification de votre convocation à un entretien – Orange Digital Center" if updated else \
+            "Convocation à un entretien – Orange Digital Center"
+        return [candidate.email], subject, html
 
     @staticmethod
     def on_accepted(_job, _now):

@@ -312,17 +312,20 @@ class InterviewQueryService:
 
     @staticmethod
     def _sent_invitations(pairs):
-        """(campaign_id, candidature_id) pairs whose interview invitation e-mail was accepted."""
+        """(campaign_id, candidature_id) pairs whose latest interview invitation e-mail was accepted.
+
+        A moved candidate gets a new invitation: until it leaves, the candidate is not shown as invited.
+        """
         if not pairs:
             return set()
-        return {
-            (job.batch_key, job.candidate_id)
-            for job in EmailJob.objects(
-                kind=INVITATION_KIND, status="sent",
-                batch_key__in=list({campaign for campaign, _ in pairs}),
-                candidate_id__in=list({candidate for _, candidate in pairs}),
-            ).only("batch_key", "candidate_id")
-        }
+        latest = {}
+        for job in EmailJob.objects(
+            kind=INVITATION_KIND, status__ne="cancelled",
+            batch_key__in=list({campaign for campaign, _ in pairs}),
+            candidate_id__in=list({candidate for _, candidate in pairs}),
+        ).order_by("created_at").only("batch_key", "candidate_id", "status"):
+            latest[(job.batch_key, job.candidate_id)] = job.status
+        return {pair for pair, status in latest.items() if status == "sent"}
 
     def _direct_status_groups(self, query):
         """Evaluation ids per direct-interview status, over the whole filtered set (not only one page)."""
