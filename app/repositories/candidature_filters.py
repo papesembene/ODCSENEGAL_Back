@@ -39,6 +39,15 @@ def candidate_filter(filters):
             clauses.append({"status": status})
         else:
             raise ValueError("Statut de candidature invalide")
+    campaign = filters.get("campaign")
+    if campaign and campaign != "all":
+        if campaign == "none":
+            # Applications received before campaigns were recorded on each candidature.
+            clauses.append({"$or": [{"candidature_campaign_id": {"$exists": False}}, {"candidature_campaign_id": {"$in": [None, ""]}}]})
+        elif isinstance(campaign, str) and re.fullmatch(r"[0-9a-f]{24}", campaign):
+            clauses.append({"candidature_campaign_id": campaign})
+        else:
+            raise ValueError("Campagne invalide")
     gender = filters.get("gender")
     if gender and gender != "all":
         if gender not in GENDERS:

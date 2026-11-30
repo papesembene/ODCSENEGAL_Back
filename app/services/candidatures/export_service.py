@@ -3,6 +3,7 @@
 import csv
 from io import StringIO
 
+from app.models.candidature_campaign import CandidatureCampaign
 from app.repositories.candidature_filters import candidate_filter
 from app.repositories.candidature_read_repository import CandidatureReadRepository
 
@@ -10,7 +11,7 @@ from app.repositories.candidature_read_repository import CandidatureReadReposito
 EXPORT_COLUMNS = (
     ("first_name", "Prenom"), ("last_name", "Nom"), ("email", "Email"),
     ("phone", "Telephone"), ("gender", "Genre"), ("desired_training", "Formation"),
-    ("training_site_name", "Site de formation"),
+    ("training_site_name", "Site de formation"), ("campaign", "Campagne"),
     ("status", "Statut"), ("application_date", "Date de candidature"),
     ("date_of_birth", "Date de naissance"), ("place_of_birth", "Lieu de naissance"),
     ("nationality", "Nationalite"), ("region_of_residence", "Region / localite de residence"),
@@ -24,6 +25,7 @@ EXPORT_COLUMNS = (
 def export_candidates(filters):
     candidate_filter(filters)  # Validate before Flask starts the streamed response.
     repository = CandidatureReadRepository()
+    titles = {str(item.id): item.title for item in CandidatureCampaign.objects.only("title")}
 
     def stream():
         output = StringIO(newline="")
@@ -32,6 +34,7 @@ def export_candidates(filters):
         writer.writerow([title for _, title in EXPORT_COLUMNS])
         yield output.getvalue()
         for row in repository.export_rows(filters):
+            row["campaign"] = titles.get(row.get("candidature_campaign_id") or "", "")
             output.seek(0)
             output.truncate(0)
             cells = []

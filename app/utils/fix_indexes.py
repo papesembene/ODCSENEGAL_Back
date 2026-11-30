@@ -27,6 +27,7 @@ def ensure_critical_indexes():
     from app.models.test_session import TestSession
     from app.models.test_violation import TestViolation
     from app.models.interview import InterviewCampaign, InterviewEvaluation, InterviewSlot
+    from app.models.bootcamp import Bootcamp, BootcampParticipant
     from app.models.portal_content import PortalContent
     from app.models.candidature_campaign import CandidatureCampaign
     from app.models.email_job import EmailJob
@@ -42,6 +43,8 @@ def ensure_critical_indexes():
         InterviewCampaign,
         InterviewSlot,
         InterviewEvaluation,
+        Bootcamp,
+        BootcampParticipant,
         PortalContent,
         CandidatureCampaign,
         EmailJob,
