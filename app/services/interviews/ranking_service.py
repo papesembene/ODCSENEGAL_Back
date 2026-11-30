@@ -9,8 +9,11 @@ from datetime import datetime
 from random import Random
 import secrets
 
+from bson import ObjectId
+
 from mongoengine import Q
 
+from app.models.candidature import Candidature
 from app.models.interview import InterviewCampaign, InterviewEvaluation
 from app.services.interviews.exceptions import InterviewConflictError, InterviewValidationError
 from app.services.interviews import assignments
@@ -81,6 +84,9 @@ class InterviewRankingService:
                 "comment": evaluation.questionnaire.get("comment") or "",
                 "validated_at": evaluation.questionnaire.get("finalized_at"),
             })
+        excluded = set(Candidature.objects(id__in=[row["candidate_id"] for row in rows], status="rejected").distinct("id")) if rows else set()
+        # Candidates excluded from the process keep their interview as history but are not ranked.
+        rows = [row for row in rows if ObjectId(row["candidate_id"]) not in excluded] if excluded else rows
         rows.sort(key=lambda row: (-_score(row["scores"]["global"]), (row["last_name"] or "").casefold(),
                                    (row["first_name"] or "").casefold(), row["candidate_id"]))
         rank = 0

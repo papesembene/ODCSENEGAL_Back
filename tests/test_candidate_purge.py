@@ -8,7 +8,7 @@ from mongoengine import connect, disconnect
 from app.models.bootcamp import BootcampParticipant
 from app.models.email_job import EmailJob
 from app.models.interview import InterviewCampaign, InterviewEvaluation
-from app.services.candidatures.purge import purge_candidate_traces
+from app.services.candidatures.purge import purge_candidate_traces, release_excluded_candidate
 
 
 @unittest.skipUnless(os.getenv("TEST_LOCAL_MONGO") == "1", "requires local MongoDB")
@@ -46,6 +46,19 @@ class CandidatePurgeTest(unittest.TestCase):
         self.assertEqual([kept], [row.candidate_id for row in BootcampParticipant.objects])
         self.assertEqual("cancelled", EmailJob.objects(dedup_key="pending").get().status)
         self.assertEqual("sent", EmailJob.objects(dedup_key="sent").get().status)
+
+    def test_excluded_candidate_leaves_planning_but_keeps_started_interviews(self):
+        waiting, started = str(ObjectId()), str(ObjectId())
+        InterviewEvaluation(campaign_id="w1", candidature_id=waiting, validator_id="v1").save()
+        InterviewEvaluation(campaign_id="w1", candidature_id=started, validator_id="v1", questionnaire={"status": "validated"}).save()
+        EmailJob(dedup_key="invite", batch_key="w1", kind="interview_invitation", candidate_id=waiting, status="pending", payload={"email": "w@example.com"}).save()
+
+        release_excluded_candidate(waiting)
+        release_excluded_candidate(started)
+
+        self.assertEqual([started], [row.candidature_id for row in InterviewEvaluation.objects(campaign_id="w1")])
+        self.assertEqual("cancelled", EmailJob.objects(dedup_key="invite").get().status)
+
 
 if __name__ == "__main__":
     unittest.main()

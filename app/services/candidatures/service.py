@@ -261,13 +261,24 @@ class CandidatureService:
         return candidature
 
     def update_candidature(self, candidature_id, data):
+        from app.models.bootcamp import BootcampParticipant
+        from app.services.candidatures.purge import release_excluded_candidate
+
         candidature = self.get_candidature(candidature_id)
+        excluding = data.get("status") == "rejected" and candidature.status != "rejected"
+        if excluding and BootcampParticipant.objects(candidate_id=str(candidature.id)).first():
+            raise CandidatureServiceError(
+                "Ce candidat est inscrit dans un Bootcamp : retirez-le d’abord du Bootcamp pour l’exclure.", 409,
+            )
         for field in self.UPDATE_FIELDS:
             if field in data:
                 setattr(candidature, field, data[field])
         candidature.updated_at = self.now()
         try:
-            return self.repository.save(candidature)
+            saved = self.repository.save(candidature)
+            if excluding:
+                release_excluded_candidate(candidature.id)
+            return saved
         except ValidationError as error:
             raise CandidatureServiceError(
                 f"Erreur de validation : {error}",

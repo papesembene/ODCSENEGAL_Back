@@ -29,3 +29,18 @@ def purge_candidate_traces(candidate_id):
         selection["revision"] = selection.get("revision", 0) + 1
         InterviewCampaign.objects(id=workspace.id).update_one(set__preselection=selection)
     return removed
+
+
+def release_excluded_candidate(candidate_id):
+    """A candidate excluded from the process leaves interviews not yet started; started ones stay as history.
+
+    Undelivered invitations are cancelled. Bootcamp places are handled by the caller (exclusion is refused).
+    """
+    candidate_id = str(candidate_id)
+    released = InterviewEvaluation.objects(
+        candidature_id=candidate_id, __raw__={"$or": [{"questionnaire.status": {"$exists": False}}, {"questionnaire.status": None}]},
+    ).delete()
+    cancelled = EmailJob.objects(
+        candidate_id=candidate_id, kind="interview_invitation", status__in=["pending", "sending", "failed"],
+    ).update(set__status="cancelled", unset__payload=1)
+    return {"evaluations": released, "emails": cancelled}
