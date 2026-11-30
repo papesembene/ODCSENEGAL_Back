@@ -88,6 +88,7 @@ class Candidature(Document):
             'computer_skills': self.computer_skills,
             'available_for_10_months': self.available_for_10_months,
             'desired_training': self.desired_training,
+            'candidature_campaign_id': self.candidature_campaign_id or '',
             'training_site': self.training_site or '',
             'training_site_name': self.training_site_name or '',
             'accept_conditions': self.accept_conditions,

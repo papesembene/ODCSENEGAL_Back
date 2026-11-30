@@ -9,7 +9,7 @@ from app.services.trainings.catalog import find_training, get_catalog
 
 
 PAGE_FIELDS = ("first_name", "last_name", "email", "phone", "gender", "desired_training", "status", "created_at",
-               "training_site", "training_site_name")
+               "training_site", "training_site_name", "candidature_campaign_id")
 EMPTY_COUNTS = dict(total=0, femmes=0, hommes=0, acceptes=0, enAttente=0, refuses=0)
 
 
@@ -67,12 +67,14 @@ class CandidatureReadRepository:
                 "page": page, "per_page": per_page,
                 "pagination": {"page": page, "per_page": per_page, "total": total, "total_pages": pages}}
 
-    def dashboard(self, days=7):
+    def dashboard(self, days=7, campaign=None):
         days = bounded_integer(days, 7, 90)
+        # Same campaign filter as the candidate list, so totals and charts describe the same candidates.
+        scope = candidate_filter({"campaign": campaign})
         today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         start = today - timedelta(days=days - 1)
         counts = count_expression()
-        result = next(self.collection().aggregate([{"$facet": {
+        result = next(self.collection().aggregate([*([{"$match": scope}] if scope else []), {"$facet": {
             "stats": [{"$group": {"_id": None, **counts}}],
             "formations": [{"$group": {"_id": "$desired_training", **counts}}],
             "nationalities": [

@@ -155,7 +155,7 @@ def get_all_candidatures():
 @admin_required({"competences", "super_admin"})
 def get_candidates_dashboard():
     try:
-        data = CandidatureReadRepository().dashboard(request.args.get("days"))
+        data = CandidatureReadRepository().dashboard(request.args.get("days"), request.args.get("campaign"))
         return jsonify({"success": True, "data": data})
     except ValueError as error:
         return jsonify({"success": False, "error": str(error)}), 400
