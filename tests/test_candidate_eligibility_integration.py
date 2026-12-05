@@ -16,7 +16,7 @@ from pymongo import MongoClient
 from app.repositories.candidature_read_repository import CandidatureReadRepository
 from app.services.candidatures.export_service import export_candidates
 from app.utils.candidate_eligibility import age_eligibility_filter
-from age_rule_fixtures import CATALOG
+from tests.age_rule_fixtures import CATALOG
 
 
 @unittest.skipUnless(os.getenv("TEST_LOCAL_MONGO") == "1", "requires disposable local MongoDB")

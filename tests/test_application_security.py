@@ -196,7 +196,7 @@ class ApplicationSecurityTest(unittest.TestCase):
             login.assert_not_called()
 
     def test_registration_payload_cannot_grant_administrative_roles(self):
-        from test_profile_service import FakeUserRepository
+        from tests.test_profile_service import FakeUserRepository
         user=ProfileService(FakeUserRepository()).register({
             'email':'synthetic@example.com','password':'Test-secret-123','profileType':'student',
             'is_admin':True,'admin_type':'super_admin','profile_data':{'admin_scope':'super_admin'},

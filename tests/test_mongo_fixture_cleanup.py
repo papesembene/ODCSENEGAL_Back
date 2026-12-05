@@ -16,7 +16,7 @@ class MongoFixtureCleanupTest(unittest.TestCase):
         )
         for module_name, class_name, connection_function in fixtures:
             with self.subTest(fixture=class_name):
-                module = importlib.import_module(module_name)
+                module = importlib.import_module(f"tests.{module_name}")
                 fixture = getattr(module, class_name)
                 connection = Mock()
                 connection.admin.command.side_effect = RuntimeError("MongoDB unavailable")
