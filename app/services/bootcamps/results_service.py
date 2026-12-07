@@ -17,7 +17,7 @@ from app.models.bootcamp import Bootcamp, BootcampParticipant
 from app.models.candidature import Candidature
 from app.models.email_job import EmailJob
 from app.models.interview import InterviewCampaign, InterviewEvaluation
-from app.services.email_outbox import EmailOutbox
+from app.services.email_outbox import EmailDeferred, EmailOutbox
 from app.services.interviews.exceptions import InterviewConflictError, InterviewValidationError
 from app.services.interviews.ranking_service import _actor
 from app.services.interviews.referential_service import ReferentialInterviews
@@ -97,6 +97,32 @@ class FinalResultsService:
                       if bootcamps[participant.bootcamp_id].status == "submitted")
 
     @staticmethod
+    def _submissions(bootcamps):
+        return sorted([str(item.id), item.submission_revision] for item in bootcamps if item.status == "submitted")
+
+    @classmethod
+    def _submissions_changed(cls, results, bootcamps):
+        if any(item.status == "launched" for item in bootcamps):
+            return True
+        submissions = cls._submissions(bootcamps)
+        if "submissions" in results:
+            return results["submissions"] != submissions
+        # Older validations predate submission revisions.
+        return any(revision > 0 for _, revision in submissions)
+
+    @classmethod
+    def _approval_changed(cls, results, bootcamps, participants):
+        return (cls._submissions_changed(results, bootcamps.values())
+                or results.get("fingerprint") != cls._fingerprint(bootcamps, participants))
+
+    @classmethod
+    def _require_current_approval(cls, results, bootcamps, participants):
+        if results.get("status") != "validated":
+            raise InterviewValidationError("Validez les résultats avant de les envoyer.")
+        if cls._approval_changed(results, bootcamps, participants):
+            raise InterviewConflictError("Les résultats ont changé depuis la validation : validez de nouveau les résultats.")
+
+    @staticmethod
     def _latest_jobs(workspace_id):
         latest = {}
         for job in EmailJob.objects(kind=RESULT_KIND, batch_key=workspace_id).order_by("created_at").only(
@@ -137,7 +163,7 @@ class FinalResultsService:
             "formation": training["code"], "title": training["title"], "workspace_id": str(workspace.id),
             "revision": results.get("revision", 0), "status": results.get("status", "draft"),
             "validated_at": results.get("validated_at"), "validated_by": results.get("validated_by"),
-            "changed_since_validation": validated and results.get("fingerprint") != self._fingerprint(bootcamps, participants),
+            "changed_since_validation": validated and self._approval_changed(results, bootcamps, participants),
             "bootcamps": {"total": len(bootcamps), "submitted": len(submitted),
                           "launched": sum(item.status == "launched" for item in bootcamps.values()),
                           "draft": sum(item.status == "draft" for item in bootcamps.values())},
@@ -213,7 +239,8 @@ class FinalResultsService:
         actor = _actor(admin)
         fingerprint = self._fingerprint(bootcamps, participants)
         counts = {decision: sum(decision == item[1] for item in fingerprint) for decision in NOTIFIED_DECISIONS}
-        results.update(status="validated", validated_at=now, validated_by=actor, fingerprint=fingerprint)
+        results.update(status="validated", validated_at=now, validated_by=actor, fingerprint=fingerprint,
+                       submissions=self._submissions(bootcamps.values()))
         results["history"] = [*results.get("history", []), {"at": now, "by": actor, "action": "validate", "counts": counts}]
         self._save(workspace, data.get("revision"), results)
         return self.get(formation, data.get("campaign_id"))
@@ -251,10 +278,7 @@ class FinalResultsService:
             raise InterviewValidationError("Confirmez l’envoi des résultats.")
         workspace, training, _, bootcamps, participants = self._context(formation, data.get("campaign_id"))
         results = dict(workspace.final_results or {})
-        if results.get("status") != "validated":
-            raise InterviewValidationError("Validez les résultats avant de les envoyer.")
-        if results.get("fingerprint") != self._fingerprint(bootcamps, participants):
-            raise InterviewConflictError("Des décisions ont changé depuis la validation : validez de nouveau les résultats.")
+        self._require_current_approval(results, bootcamps, participants)
         wanted = data.get("candidate_ids")
         if not isinstance(wanted, list) or not wanted or len(wanted) > 5000:
             raise InterviewValidationError("Sélectionnez au moins un destinataire.")
@@ -275,7 +299,8 @@ class FinalResultsService:
             if not candidate:
                 continue
             key = sha256(f"final:{workspace_id}:{participant.candidate_id}:{participant.decision}".encode()).hexdigest()
-            if EmailJob.objects(dedup_key=key).first():
+            existing = EmailJob.objects(dedup_key=key).only("status").first()
+            if existing and existing.status != "cancelled":
                 skipped += 1
                 continue
             subject, html = render(templates[participant.decision], {
@@ -283,11 +308,17 @@ class FinalResultsService:
                 "bootcamp": bootcamps[participant.bootcamp_id].title,
             })
             counts[participant.decision] += 1
-            operations.append(UpdateOne({"dedup_key": key}, {"$setOnInsert": {
+            job = {
                 "dedup_key": key, "batch_key": workspace_id, "kind": RESULT_KIND, "group_id": participant.decision,
                 "candidate_id": participant.candidate_id, "status": "pending", "attempts": 0, "created_at": now,
                 "next_attempt_at": now, "payload": {"email": candidate.email, "subject": subject, "html": html},
-            }}, upsert=True))
+            }
+            if existing:
+                operations.append(UpdateOne({"_id": existing.id, "status": "cancelled"}, {
+                    "$set": job, "$unset": {"last_error": "", "lock_token": "", "locked_until": ""},
+                }))
+            else:
+                operations.append(UpdateOne({"dedup_key": key}, {"$setOnInsert": job}, upsert=True))
         if operations:
             outbox._insert_jobs(EmailJob._get_collection(), operations)
             moment = datetime.utcnow().isoformat() + "Z"
@@ -299,7 +330,8 @@ class FinalResultsService:
         return {"queued": len(operations), "skipped": skipped, "counts": counts}
 
     def retry(self, formation, data):
-        workspace, _, _, _, _ = self._context(formation, (data or {}).get("campaign_id"))
+        workspace, _, _, bootcamps, participants = self._context(formation, (data or {}).get("campaign_id"))
+        self._require_current_approval(workspace.final_results or {}, bootcamps, participants)
         outbox = EmailOutbox()
         jobs = EmailJob.objects(kind=RESULT_KIND, batch_key=str(workspace.id))
         outbox.requeue(jobs)
@@ -313,9 +345,25 @@ class FinalResultOutbox(EmailOutbox):
         payload = job.payload or {}
         if not candidate or candidate.email != payload.get("email"):
             return None
-        participant = BootcampParticipant.objects(candidate_id=job.candidate_id).only("decision").first()
-        if not participant or participant.decision != job.group_id:
+        workspace = InterviewCampaign.objects(id=job.batch_key).only("final_results").first() if ObjectId.is_valid(job.batch_key) else None
+        if not workspace:
             return None
+        bootcamps = {str(item.id): item for item in Bootcamp.objects(interview_campaign_id=job.batch_key).only(
+            "status", "submission_revision",
+        )}
+        participant = BootcampParticipant.objects(bootcamp_id__in=list(bootcamps), candidate_id=job.candidate_id).only(
+            "bootcamp_id", "decision",
+        ).first()
+        if not participant:
+            return None
+        bootcamp = bootcamps[participant.bootcamp_id]
+        if bootcamp.status == "submitted" and participant.decision != job.group_id:
+            return None
+        results = workspace.final_results or {}
+        if (bootcamp.status != "submitted" or results.get("status") != "validated"
+                or FinalResultsService._submissions_changed(results, bootcamps.values())
+                or [job.candidate_id, job.group_id] not in (results.get("fingerprint") or [])):
+            raise EmailDeferred
         return [candidate.email], payload["subject"], payload["html"]
 
     @staticmethod
