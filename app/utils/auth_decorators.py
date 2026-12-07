@@ -4,6 +4,7 @@ from flask import g, jsonify, request
 from werkzeug.exceptions import Unauthorized
 
 from app.services.auth_service import AuthService
+from app.utils.admin_roles import FULL_ADMIN_TYPES
 
 
 def _extract_bearer_token():
@@ -20,6 +21,8 @@ def _extract_bearer_token():
 
 def admin_required(admin_types=None, *, allow_interview_members=False):
     allowed_types = set(admin_types or [])
+    if allowed_types & FULL_ADMIN_TYPES:
+        allowed_types.update(FULL_ADMIN_TYPES)
 
     def decorator(view_func):
         @wraps(view_func)
@@ -39,7 +42,7 @@ def admin_required(admin_types=None, *, allow_interview_members=False):
 
                 if (
                     not allow_interview_members
-                    and getattr(user, "admin_type", None) != "super_admin"
+                    and getattr(user, "admin_type", None) not in FULL_ADMIN_TYPES
                     and (getattr(user, "profile_data", None) or {}).get("admin_scope") == "interview_member"
                 ):
                     return jsonify({"success": False, "error": "Acces reserve aux administrateurs de la plateforme"}), 403
