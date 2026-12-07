@@ -24,6 +24,7 @@ from app.services.interviews.access_policy import (
     is_interview_member, slot_access, utc_iso, visible_slots_condition,
 )
 from app.services.tests.formation_catalog import formation_aliases
+from app.utils.admin_roles import FULL_ADMIN_TYPES
 
 
 INVITATION_KIND = "interview_invitation"
@@ -66,7 +67,7 @@ class InterviewQueryService:
             admins = User.objects(
                 is_admin=True,
                 is_active=True,
-                admin_type__in=["competences", "super_admin"],
+                admin_type__in=["competences", *FULL_ADMIN_TYPES],
                 profile_data__admin_scope="interview_member",
             ).order_by("first_name", "last_name")
         occupancy = self._occupancy(slots)

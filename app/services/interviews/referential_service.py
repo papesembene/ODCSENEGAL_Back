@@ -28,6 +28,7 @@ from app.services.interviews.scheduling import LEGACY_MINUTES, normalize_schedul
 from app.services.candidatures.current_edition import current_edition_campaigns
 from app.services.trainings.age_rules import parse_age_rule
 from app.services.trainings.catalog import find_training, get_catalog, require_training
+from app.utils.admin_roles import FULL_ADMIN_TYPES
 
 
 INVITATION_KIND = "interview_invitation"
@@ -153,7 +154,7 @@ class ReferentialInterviews:
     @staticmethod
     def _validators(formation=None, *, include_inactive=False):
         users = User.objects(
-            is_admin=True, admin_type__in=["competences", "super_admin"],
+            is_admin=True, admin_type__in=["competences", *FULL_ADMIN_TYPES],
             profile_data__admin_scope="interview_member", __raw__=role_query("validator"),
         )
         if not include_inactive:
