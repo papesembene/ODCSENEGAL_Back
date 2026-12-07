@@ -81,6 +81,48 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
     def get(self, path):
         return self.client.get("/api/admin/interviews/" + path, headers=self.headers)
 
+    def test_interviews_default_to_published_campaign_even_after_registrations_close(self):
+        now = datetime.utcnow()
+        formation = "dev-web-mobile"
+        past = CandidatureCampaign(
+            title="Campagne publiée clôturée", formation=formation, status="published",
+            start_at=now - timedelta(days=12), end_at=now - timedelta(days=4),
+        ).save()
+        archived = CandidatureCampaign(
+            title="Campagne archivée", formation=formation, status="archived",
+            start_at=now - timedelta(days=3), end_at=now - timedelta(days=1),
+        ).save()
+        upcoming = CandidatureCampaign(
+            title="Campagne publiée à venir", formation=formation, status="published",
+            start_at=now + timedelta(days=1), end_at=now + timedelta(days=8),
+        ).save()
+        for campaign in (past, archived, upcoming):
+            self.addCleanup(campaign.delete)
+
+        administrator = SimpleNamespace(id=ObjectId(), admin_type="super_admin", is_admin=True, profile_data={})
+        with patch("app.utils.auth_decorators.AuthService.verify_token", return_value=administrator):
+            overview = self.get("overview")
+            self.assertEqual(200, overview.status_code, overview.json)
+            row = next(item for item in overview.json["data"] if item["formation"] == formation)
+            self.assertEqual((str(past.id), "closed"),
+                             (row["candidature_campaign"]["id"], row["candidature_campaign"]["lifecycle_status"]))
+            detail = f"referentials/{formation}"
+            self.assertEqual(str(past.id), self.get(detail).json["data"]["candidature_campaign"]["id"])
+            self.assertEqual(str(archived.id), self.get(f"{detail}?campaign_id={archived.id}").json["data"]["candidature_campaign"]["id"])
+
+            past.update(set__status="archived")
+            future = self.get(detail).json["data"]["candidature_campaign"]
+            self.assertEqual((str(upcoming.id), "upcoming"), (future["id"], future["lifecycle_status"]))
+            response = self.client.post(f"/api/admin/interviews/{detail}", headers=self.headers, json={
+                "action": "links", "revision": 0, "campaign_id": str(upcoming.id),
+                "links": ["https://teams.microsoft.com/l/meetup-join/test"],
+            })
+            self.assertEqual(400, response.status_code, response.json)
+
+            upcoming.update(set__status="draft")
+            self.assertIsNone(self.get(detail).json["data"]["candidature_campaign"])
+            self.assertNotIn(formation, [item["formation"] for item in self.get("overview").json["data"]])
+
     def test_validator_can_change_password_and_rotate_sessions(self):
         self.auth.stop()
         self.client.application.config["JWT_SECRET_KEY"] = "interview-access-integration-secret"
@@ -353,6 +395,7 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
                 title="Nouvelle promotion", formation="all", status="published",
                 start_at=now + timedelta(days=1), end_at=now + timedelta(days=20),
             ).save()
+            self.addCleanup(newer.delete)
             self.assertEqual(str(source.id), self.get("referentials/dev-data").json["data"]["candidature_campaign"]["id"])
             newer.update(set__start_at=now - timedelta(days=1))
             fresh = self.get("referentials/dev-data").json["data"]

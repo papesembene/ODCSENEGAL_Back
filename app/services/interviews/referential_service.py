@@ -9,7 +9,7 @@ import secrets
 from urllib.parse import urlsplit, urlunsplit
 
 from bson import ObjectId
-from mongoengine import NotUniqueError
+from mongoengine import NotUniqueError, Q
 from pymongo import UpdateOne
 
 from app.models.candidature import Candidature
@@ -50,9 +50,12 @@ def _teams_url(value):
 
 class ReferentialInterviews:
     @staticmethod
-    def _sources(code, now):
+    def _sources(code, now, *, include_upcoming_published=False):
+        started = Q(start_at__lte=now)
+        if include_upcoming_published:
+            started |= Q(status="published")
         return list(CandidatureCampaign.objects(
-            formation__in=[code, "all"], status__in=["published", "archived"], start_at__lte=now,
+            started, formation__in=[code, "all"], status__in=["published", "archived"],
         ).order_by("-start_at", "-id"))
 
     @staticmethod
@@ -61,13 +64,20 @@ class ReferentialInterviews:
         opened = next((source for source in published if source.end_at >= now), None)
         return opened or next(iter(sources), None)
 
-    def _workspace(self, formation, *, create=False, campaign_id=None):
+    @staticmethod
+    def _published_source(sources, now):
+        published = [source for source in sources if source.status == "published"]
+        opened = next((source for source in published if source.start_at <= now <= source.end_at), None)
+        started = next((source for source in published if source.start_at <= now), None)
+        return opened or started or min(published, key=lambda source: source.start_at, default=None)
+
+    def _workspace(self, formation, *, create=False, campaign_id=None, published_default=False):
         # An empty identifier (page opened without ?campaign_id=) means the referential's default campaign.
         campaign_id = campaign_id or None
         training = require_training(formation)
         code = training["code"]
         now = datetime.utcnow()
-        sources = self._sources(code, now)
+        sources = self._sources(code, now, include_upcoming_published=published_default)
         source = None
         if campaign_id == LEGACY_CAMPAIGN:
             workspace = InterviewCampaign.objects(referential_key=code).first()
@@ -78,10 +88,10 @@ class ReferentialInterviews:
             if not source:
                 raise InterviewValidationError("Campagne de candidature indisponible pour ce référentiel.")
         else:
-            source = self._default_source(sources, now)
+            source = self._published_source(sources, now) if published_default else self._default_source(sources, now)
 
         if campaign_id != LEGACY_CAMPAIGN:
-            workspace = self._find_workspace(code, source)
+            workspace = self._find_workspace(code, source) if source or not published_default else None
         if workspace:
             assignments.migrate_workspace(workspace)
         if workspace or not create:
@@ -124,8 +134,9 @@ class ReferentialInterviews:
 
     @staticmethod
     def _campaign_label(source, now):
+        lifecycle_status = source.lifecycle_status(now)
         return {"id": str(source.id), "title": source.title, "promotion": source.promotion or "",
-                "is_open": source.lifecycle_status(now) == "open"}
+                "lifecycle_status": lifecycle_status, "is_open": lifecycle_status == "open"}
 
     @staticmethod
     def _validators(formation=None, *, include_inactive=False):
@@ -167,7 +178,7 @@ class ReferentialInterviews:
             status__in=["published", "archived"], start_at__lte=now,
         ).order_by("-start_at", "-id")]
 
-    def overview(self, campaign_id=None):
+    def overview(self, campaign_id=None, *, published_default=False):
         """One row per referential; by default each uses its current campaign, or the chosen campaign when given."""
         workspaces = {item.referential_key: item for item in InterviewCampaign.objects(referential_key__ne=None)}
         candidates = []
@@ -183,7 +194,12 @@ class ReferentialInterviews:
             code = training["code"]
             if chosen and chosen.formation not in (code, "all"):
                 continue
-            source = chosen or self._default_source(self._sources(code, now), now)
+            source = chosen
+            if not source:
+                sources = self._sources(code, now, include_upcoming_published=published_default)
+                source = self._published_source(sources, now) if published_default else self._default_source(sources, now)
+            if published_default and not source:
+                continue
             legacy = workspaces.get(code)
             workspace = workspaces.get(f"{code}:{source.id}") if source else legacy
             if source and not workspace and legacy and self._legacy_source_id(legacy) == str(source.id):
@@ -473,7 +489,7 @@ class ReferentialInterviews:
         }
 
     def get(self, formation, search="", page=1, *, group=None, groups_only=False, campaign_id=None):
-        workspace, training, source = self._workspace(formation, campaign_id=campaign_id)
+        workspace, training, source = self._workspace(formation, campaign_id=campaign_id, published_default=True)
         config = workspace.distribution if workspace else {"revision": 0, "validators": {}}
         available = self._validators(training["code"])
         validators = config["validators"]
