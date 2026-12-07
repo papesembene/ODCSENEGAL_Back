@@ -25,7 +25,9 @@ class Bootcamp(Document):
     launched_by = DictField(default=dict)
     submitted_at = DateTimeField()
     submitted_by = DictField(default=dict)
+    submission_revision = IntField(default=0)
     revision = IntField(default=0)
+    placement_locked_until = DateTimeField()
     created_at = DateTimeField(default=datetime.utcnow)
     updated_at = DateTimeField(default=datetime.utcnow)
 

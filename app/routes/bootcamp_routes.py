@@ -56,6 +56,15 @@ def referential_bootcamps(formation):
     return _respond(run)
 
 
+@bootcamp_bp.route("/bootcamps/referentials/<formation>/placements", methods=["POST"])
+@admin_required(ADMIN_TYPES)
+def bootcamp_placements(formation):
+    def run():
+        _planning_admin()
+        return service.save_placements(formation, _payload(), request.args.get("campaign_id") or None)
+    return _respond(run)
+
+
 @bootcamp_bp.route("/bootcamps/results", methods=["GET"])
 @admin_required(ADMIN_TYPES)
 def all_final_results():

@@ -10,6 +10,10 @@ from app.runtime_config import env_int
 from app.services.email_transport import EmailTransport
 
 
+class EmailDeferred(Exception):
+    """The job is still valid but a workflow step must be completed before delivery."""
+
+
 class EmailOutbox:
     def __init__(self, transport=None, now=None):
         self.transport = transport or EmailTransport()
@@ -79,6 +83,12 @@ class EmailOutbox:
                 EmailJob.objects(id=job.id, lock_token=token).update_one(set__status="cancelled", unset__payload=1)
                 return True
             result = self.transport.send_html(*message)
+        except EmailDeferred:
+            EmailJob.objects(id=job.id, lock_token=token).update_one(
+                set__status="pending", inc__attempts=-1, set__next_attempt_at=self.now() + timedelta(minutes=1),
+                unset__locked_until=1, unset__lock_token=1,
+            )
+            return True
         except Exception:
             result = {"sent": False, "retryable": True, "message": "Erreur temporaire du worker"}
         if result["sent"]:
