@@ -13,7 +13,7 @@ import zipfile
 from werkzeug.datastructures import FileStorage
 from werkzeug.exceptions import Unauthorized, ServiceUnavailable
 
-from app.models.user import FileField, StudentProfile
+from app.models.user import FileField, StudentProfile, User
 from app.routes.auth_routes import auth_bp
 from app.routes.admin_routes import admin_bp
 from app.routes.candidature_routes import candidature_bp, candidature_public_bp
@@ -52,6 +52,7 @@ class ApplicationSecurityTest(unittest.TestCase):
         for identity,admin_type,scope,active in (
             ('owner',None,None,True),('other',None,None,True),
             ('admin','super_admin',None,True),('jury','competences','interview_member',True),
+            ('platform-admin','admin',None,True),
             ('startup','startups',None,True),('inactive','super_admin',None,False),
         ):
             self.users[identity]=SimpleNamespace(id=identity,is_admin=bool(admin_type),admin_type=admin_type,
@@ -87,6 +88,38 @@ class ApplicationSecurityTest(unittest.TestCase):
         self.requests.assert_not_called()
         self.assertEqual(self.client.get('/api/resources/all',headers=self.headers('admin')).status_code,200)
         self.requests.assert_called_once_with()
+
+    def test_admin_profile_can_be_created_and_has_the_same_platform_access_as_super_admin(self):
+        endpoint = "/api/admin/admin-profiles"
+        profiles = Mock()
+        profiles.filter.return_value.order_by.return_value = []
+
+        def make_user(**fields):
+            user = User(**fields)
+            user.save = Mock(side_effect=user.validate)
+            return user
+
+        with (
+            patch("app.routes.admin_routes._admin_profile_query", return_value=profiles),
+            patch("app.routes.admin_routes.User", side_effect=make_user) as model,
+        ):
+            model.objects.return_value.first.return_value = None
+            for identity in ("admin", "platform-admin"):
+                with self.subTest(identity=identity):
+                    headers = self.headers(identity, admin_type="startups")
+                    self.assertEqual(200, self.client.get("/api/resources/all", headers=headers).status_code)
+                    self.assertEqual(200, self.client.get(endpoint + "?type=admin", headers=headers).status_code)
+            profiles.filter.assert_called_with(admin_type="admin")
+
+            response = self.client.post(endpoint, headers=self.headers("platform-admin"), json={
+                "first_name": "Awa", "last_name": "Diop", "email": "new-admin@example.test", "admin_type": "admin",
+            })
+            self.assertEqual(201, response.status_code, response.json)
+            self.assertEqual("admin", response.json["data"]["admin_type"])
+            self.assertEqual("Admin", response.json["data"]["admin_type_label"])
+            for identity in ("jury", "startup", "owner"):
+                with self.subTest(identity=identity):
+                    self.assertIn(self.client.get(endpoint, headers=self.headers(identity, admin_type="admin")).status_code, (401, 403))
 
     def test_invalid_expired_and_incomplete_tokens_fail_closed(self):
         responses=[self.client.get('/api/resources/all',headers={'Authorization':'Bearer invalid'})]

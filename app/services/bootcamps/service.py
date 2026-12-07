@@ -6,13 +6,16 @@ Coaches only see their own Bootcamps; they write an appraisal and a decision for
 then submit the results. Results are never sent to candidates from here.
 """
 
-from datetime import date, datetime
+from collections import Counter
+from contextlib import contextmanager
+from datetime import date, datetime, timedelta
 from hashlib import sha256
 from html import escape
 
 from bson import ObjectId
-from mongoengine import NotUniqueError
-from pymongo import UpdateOne
+from mongoengine import Q
+from pymongo import DeleteOne, InsertOne, UpdateOne
+from pymongo.errors import BulkWriteError
 
 from app.models.bootcamp import Bootcamp, BootcampParticipant, FINAL_DECISIONS
 from app.models.candidature import Candidature
@@ -25,7 +28,7 @@ from app.services.interviews.exceptions import (
     InterviewConflictError, InterviewForbiddenError, InterviewNotFoundError, InterviewValidationError,
 )
 from app.services.interviews.member_roles import has_role, role_query
-from app.services.interviews.ranking_service import _actor
+from app.services.interviews.ranking_service import InterviewRankingService, _actor
 from app.services.interviews.referential_service import ReferentialInterviews
 from app.services.trainings.catalog import get_catalog
 
@@ -77,7 +80,15 @@ class BootcampService:
     @staticmethod
     def _preselected(workspace):
         selection = workspace.preselection or {}
-        return list(selection.get("selected", [])) if selection.get("status") == "validated" else []
+        if selection.get("status") != "validated":
+            return []
+        selected = selection.get("selected", [])
+        if not selected:
+            return []
+        eligible = {str(candidate_id) for candidate_id in Candidature.objects(
+            id__in=selected, status__ne="rejected",
+        ).distinct("id")}
+        return [candidate_id for candidate_id in selected if candidate_id in eligible]
 
     @staticmethod
     def _coaches(formation=None, *, include_inactive=False):
@@ -102,8 +113,33 @@ class BootcampService:
             raise InterviewConflictError("Le Bootcamp a changé. Actualisez avant de recommencer.")
 
     @staticmethod
-    def _bump(bootcamp, **changes):
-        updated = Bootcamp.objects(id=bootcamp.id, revision=bootcamp.revision).update_one(
+    def _placement_unlocked(now):
+        return Q(placement_locked_until=None) | Q(placement_locked_until__lte=now)
+
+    @contextmanager
+    def _lock_placements(self, bootcamps):
+        locked_ids = []
+        now = datetime.utcnow()
+        deadline = now + timedelta(minutes=2)
+        try:
+            for bootcamp in sorted(bootcamps, key=lambda item: item.id):
+                locked = Bootcamp.objects(self._placement_unlocked(now), id=bootcamp.id, revision=bootcamp.revision).update_one(
+                    set__placement_locked_until=deadline,
+                )
+                if not locked:
+                    raise InterviewConflictError("Le Bootcamp a changé ou une affectation est en cours. Actualisez.")
+                locked_ids.append(bootcamp.id)
+            yield deadline
+        finally:
+            if locked_ids:
+                Bootcamp.objects(id__in=locked_ids, placement_locked_until=deadline).update(
+                    unset__placement_locked_until=1,
+                )
+
+    def _bump(self, bootcamp, *, placement_lock=None, **changes):
+        condition = (self._placement_unlocked(datetime.utcnow()) if placement_lock is None
+                     else Q(placement_locked_until=placement_lock, placement_locked_until__gt=datetime.utcnow()))
+        updated = Bootcamp.objects(condition, id=bootcamp.id, revision=bootcamp.revision).update_one(
             inc__revision=1, set__updated_at=datetime.utcnow(), **{f"set__{key}": value for key, value in changes.items()},
         )
         if not updated:
@@ -260,8 +296,9 @@ class BootcampService:
         bootcamp = self._bootcamp(bootcamp_id)
         if bootcamp.status != "draft":
             raise InterviewConflictError("Un Bootcamp lancé ne peut plus être supprimé.")
-        BootcampParticipant.objects(bootcamp_id=bootcamp_id).delete()
-        bootcamp.delete()
+        with self._lock_placements([bootcamp]):
+            BootcampParticipant.objects(bootcamp_id=bootcamp_id).delete()
+            bootcamp.delete()
         return {"deleted": bootcamp_id}
 
     def set_participants(self, bootcamp_id, data):
@@ -275,29 +312,105 @@ class BootcampService:
         wanted = data.get("candidate_ids")
         workspace = self.referentials._find_workspace(bootcamp.formation, CandidatureCampaign.objects(id=bootcamp.candidature_campaign_id).first())
         allowed = set(self._preselected(workspace)) if workspace else set()
-        if not isinstance(wanted, list) or any(candidate not in allowed for candidate in wanted):
-            raise InterviewValidationError("Seuls les candidats présélectionnés peuvent participer au Bootcamp.")
+        if not isinstance(wanted, list) or any(not isinstance(candidate, str) or candidate not in allowed for candidate in wanted):
+            raise InterviewValidationError("Seuls les candidats présélectionnés et toujours éligibles peuvent participer au Bootcamp.")
         wanted = list(dict.fromkeys(wanted))
         if bootcamp.capacity and len(wanted) > bootcamp.capacity:
             raise InterviewValidationError(f"Ce Bootcamp accueille au maximum {bootcamp.capacity} participant(s).")
-        current = set(BootcampParticipant.objects(bootcamp_id=bootcamp_id).distinct("candidate_id"))
+        current = {item.candidate_id: item for item in BootcampParticipant.objects(bootcamp_id=bootcamp_id).only("candidate_id")}
         elsewhere = BootcampParticipant.objects(
             candidature_campaign_id=bootcamp.candidature_campaign_id, formation=bootcamp.formation,
             candidate_id__in=[candidate for candidate in wanted if candidate not in current],
         ).count()
         if elsewhere:
             raise InterviewConflictError(f"{elsewhere} candidat(s) sont déjà inscrits dans un autre Bootcamp de cette campagne.")
-        self._bump(bootcamp)
-        BootcampParticipant.objects(bootcamp_id=bootcamp_id, candidate_id__nin=wanted).delete()
-        for candidate in wanted:
-            if candidate in current:
-                continue
-            try:
-                BootcampParticipant(bootcamp_id=bootcamp_id, candidature_campaign_id=bootcamp.candidature_campaign_id,
-                                    formation=bootcamp.formation, candidate_id=candidate).save(force_insert=True)
-            except NotUniqueError as error:
-                raise InterviewConflictError("Un candidat vient d’être inscrit dans un autre Bootcamp. Actualisez.") from error
+        placements = {candidate: (None, bootcamp_id) for candidate in wanted if candidate not in current}
+        placements.update({candidate: (bootcamp_id, None) for candidate in current.keys() - set(wanted)})
+        with self._lock_placements([bootcamp]) as lock:
+            self._bump(bootcamp, placement_lock=lock)
+            if placements:
+                self._write_placements(placements, current, bootcamp.candidature_campaign_id, bootcamp.formation)
         return {"participants": len(wanted)}
+
+    def save_placements(self, formation, data, campaign_id=None):
+        workspace, training, source = self._workspace(formation, campaign_id)
+        changes = data.get("changes") if isinstance(data, dict) else None
+        revisions = data.get("revisions") if isinstance(data, dict) else None
+        if not isinstance(changes, list) or not 1 <= len(changes) <= 5000 or not isinstance(revisions, dict):
+            raise InterviewValidationError("Affectations invalides.")
+        placements = {}
+        for change in changes:
+            if not isinstance(change, dict) or not isinstance(change.get("candidate_id"), str):
+                raise InterviewValidationError("Affectation invalide.")
+            candidate_id = change["candidate_id"]
+            origin, destination = change.get("from_bootcamp_id"), change.get("to_bootcamp_id")
+            if (not ObjectId.is_valid(candidate_id) or candidate_id in placements or origin == destination
+                    or any(value is not None and (not isinstance(value, str) or not ObjectId.is_valid(value))
+                           for value in (origin, destination))):
+                raise InterviewValidationError("Affectation invalide.")
+            placements[candidate_id] = (origin, destination)
+
+        bootcamp_ids = {value for pair in placements.values() for value in pair if value is not None}
+        bootcamps = {str(item.id): item for item in Bootcamp.objects(
+            id__in=list(bootcamp_ids), interview_campaign_id=str(workspace.id),
+            candidature_campaign_id=str(source.id), formation=training["code"],
+        )}
+        if bootcamps.keys() != bootcamp_ids:
+            raise InterviewValidationError("Les Bootcamps doivent appartenir au même référentiel et à la même campagne.")
+        for bootcamp_id, bootcamp in bootcamps.items():
+            self._check_revision(bootcamp, revisions.get(bootcamp_id))
+            if bootcamp.status != "draft":
+                raise InterviewConflictError("Les participants d’un Bootcamp lancé ne peuvent plus être modifiés.")
+
+        with self._lock_placements(bootcamps.values()) as lock:
+            workspace.reload()
+            allowed = set(self._preselected(workspace))
+            if any(destination and candidate not in allowed for candidate, (_, destination) in placements.items()):
+                raise InterviewValidationError("Seuls les candidats présélectionnés et toujours éligibles peuvent participer au Bootcamp.")
+            participants = BootcampParticipant.objects(candidature_campaign_id=str(source.id), formation=training["code"])
+            current = {item.candidate_id: item for item in participants.filter(candidate_id__in=list(placements))}
+            if any(origin != getattr(current.get(candidate), "bootcamp_id", None)
+                   for candidate, (origin, _) in placements.items()):
+                raise InterviewConflictError("Une affectation a changé. Actualisez avant de recommencer.")
+
+            counts = Counter(item.bootcamp_id for item in participants.filter(bootcamp_id__in=list(bootcamp_ids)).only("bootcamp_id"))
+            for origin, destination in placements.values():
+                if origin:
+                    counts[origin] -= 1
+                if destination:
+                    counts[destination] += 1
+            for bootcamp_id, bootcamp in bootcamps.items():
+                if bootcamp.capacity and counts[bootcamp_id] > bootcamp.capacity:
+                    raise InterviewValidationError(f"Le Bootcamp « {bootcamp.title} » accueille au maximum {bootcamp.capacity} participant(s).")
+
+            for bootcamp in bootcamps.values():
+                self._bump(bootcamp, placement_lock=lock)
+            self._write_placements(placements, current, str(source.id), training["code"])
+        return {"changed": len(placements)}
+
+    @staticmethod
+    def _write_placements(placements, current, campaign_id, formation):
+        additions, moves, removals = [], [], []
+        for candidate, (origin, destination) in placements.items():
+            if origin is None:
+                participant = BootcampParticipant(bootcamp_id=destination, candidature_campaign_id=campaign_id,
+                                                  formation=formation, candidate_id=candidate)
+                additions.append(InsertOne(participant.to_mongo()))
+                continue
+            match = {"_id": current[candidate].id, "bootcamp_id": origin}
+            if destination is None:
+                removals.append(DeleteOne(match))
+            else:
+                moves.append(UpdateOne(match, {"$set": {"bootcamp_id": destination}}))
+        try:
+            result = BootcampParticipant._get_collection().bulk_write([*additions, *moves, *removals])
+        except BulkWriteError as error:
+            if (error.details.get("writeConcernErrors") or not error.details.get("writeErrors")
+                    or any(item["code"] != 11000 for item in error.details["writeErrors"])):
+                raise
+            raise InterviewConflictError("Un candidat vient d’être inscrit dans un autre Bootcamp. Actualisez.") from error
+        if result.matched_count != len(moves) or result.deleted_count != len(removals):
+            raise InterviewConflictError("Une affectation a changé. Actualisez avant de recommencer.")
 
     def launch(self, bootcamp_id, data, admin):
         """Check the Bootcamp is complete, mark it launched and queue the participants' invitations."""
@@ -307,6 +420,8 @@ class BootcampService:
         self._check_revision(bootcamp, data.get("revision"))
         if bootcamp.status != "draft":
             raise InterviewConflictError("Ce Bootcamp est déjà lancé.")
+        if not InterviewRankingService.is_validated(bootcamp.interview_campaign_id):
+            raise InterviewConflictError("Validez la présélection des entretiens avant de lancer le Bootcamp.")
         problems = []
         if not bootcamp.coach_ids:
             problems.append("désignez au moins un coach")
@@ -408,10 +523,11 @@ class BootcampService:
         pending = BootcampParticipant.objects(bootcamp_id=bootcamp_id, decision="pending").count()
         if pending:
             raise InterviewValidationError(f"{pending} candidat(s) n’ont pas encore de décision.")
-        Bootcamp.objects(id=bootcamp.id, status="launched").update_one(
+        if not Bootcamp.objects(id=bootcamp.id, status="launched", revision=bootcamp.revision).update_one(
             set__status="submitted", set__submitted_at=datetime.utcnow(), set__submitted_by=_actor(coach),
-            inc__revision=1, set__updated_at=datetime.utcnow(),
-        )
+            inc__revision=1, inc__submission_revision=1, set__updated_at=datetime.utcnow(),
+        ):
+            raise InterviewConflictError("Le Bootcamp a changé. Actualisez avant de soumettre les résultats.")
         return {"id": bootcamp_id, "status": "submitted"}
 
 

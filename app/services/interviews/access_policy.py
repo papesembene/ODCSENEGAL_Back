@@ -1,6 +1,7 @@
 """Slot-scoped jury access, with server-side UTC interview windows."""
 
 from datetime import datetime, timezone
+from app.utils.admin_roles import FULL_ADMIN_TYPES
 
 
 ROLE_FIELDS = {
@@ -13,7 +14,7 @@ ROLE_FIELDS = {
 def is_interview_member(admin):
     return bool(
         admin
-        and admin.admin_type != "super_admin"
+        and admin.admin_type not in FULL_ADMIN_TYPES
         and (admin.profile_data or {}).get("admin_scope") == "interview_member"
     )
 

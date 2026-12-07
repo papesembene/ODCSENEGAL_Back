@@ -39,6 +39,7 @@ ADMIN_TYPE_LABELS = {
     "competences": "Compétences",
     "startups": "Startups",
     "cm": "Community Manager",
+    "admin": "Admin",
     "super_admin": "Super admin",
 }
 

@@ -15,9 +15,12 @@ from app.models.interview import InterviewCampaign, InterviewEvaluation
 from app.models.user import User
 from app.services.bootcamps.results_service import FinalResultOutbox, FinalResultsService
 from app.services.bootcamps.service import BootcampInvitationOutbox, BootcampService
+from app.services.candidatures.service import CandidatureService
+from app.services.email_outbox import EmailOutbox
 from app.services.interviews.exceptions import (
     InterviewConflictError, InterviewForbiddenError, InterviewValidationError,
 )
+from app.services.interviews.ranking_service import InterviewRankingService
 
 
 @unittest.skipUnless(os.getenv("TEST_LOCAL_MONGO") == "1", "requires local MongoDB")
@@ -45,7 +48,11 @@ class BootcampServiceTest(unittest.TestCase):
         self.ids = [str(ObjectId()) for _ in range(4)]
         Candidature._get_collection().insert_many([
             {"_id": ObjectId(candidate), "first_name": "Awa", "last_name": f"Candidat{index}", "email": f"c{index}@example.com",
-             "phone": "770000000", "cni_or_passport_number": f"CNI{index}", "status": "pending", "desired_training": "dev-data", "candidature_campaign_id": str(self.source.id)}
+             "phone": "770000000", "cni_or_passport_number": f"CNI{index}", "status": "pending",
+             "date_of_birth": datetime(2000, 1, 1), "place_of_birth": "Dakar", "gender": "F",
+             "nationality": "Sénégalaise", "region_of_residence": "Dakar", "computer_skills": True,
+             "available_for_10_months": True, "accept_conditions": True, "desired_training": "dev-data",
+             "candidature_campaign_id": str(self.source.id)}
             for index, candidate in enumerate(self.ids)
         ])
         self.workspace = InterviewCampaign(
@@ -104,6 +111,91 @@ class BootcampServiceTest(unittest.TestCase):
         self.service.set_participants(second, {"candidate_ids": [self.ids[1], self.ids[2]], "revision": 0})
         placed = {row["candidate_id"]: row["bootcamp_id"] for row in self.service.detail("dev-data")["candidates"]}
         self.assertEqual({self.ids[0]: first, self.ids[1]: second, self.ids[2]: second}, placed)
+
+    def test_placement_transfer_preserves_origin_when_destination_is_full(self):
+        self._validate_preselection()
+        first, second = self._create("Groupe A", capacity=1), self._create("Groupe B", capacity=1)
+        self.service.set_participants(first, {"candidate_ids": self.ids[:1], "revision": 0})
+        self.service.set_participants(second, {"candidate_ids": self.ids[1:2], "revision": 0})
+        original = BootcampParticipant.objects(candidate_id=self.ids[0]).get()
+
+        move = {"candidate_id": self.ids[0], "from_bootcamp_id": first, "to_bootcamp_id": second}
+        revisions = {first: 1, second: 1}
+        campaign_id = str(self.source.id)
+        with self.assertRaisesRegex(InterviewValidationError, "Groupe B.*au maximum 1"):
+            self.service.save_placements("dev-data", {"changes": [move], "revisions": revisions}, campaign_id)
+        original.reload()
+        self.assertEqual(first, original.bootcamp_id)
+        self.assertEqual(1, BootcampParticipant.objects(bootcamp_id=second).count())
+
+        swap = {"candidate_id": self.ids[1], "from_bootcamp_id": second, "to_bootcamp_id": first}
+        with self.service._lock_placements([Bootcamp.objects(id=second).get()]):
+            with self.assertRaisesRegex(InterviewConflictError, "affectation est en cours"):
+                self.service.save_placements("dev-data", {"changes": [move, swap], "revisions": revisions}, campaign_id)
+
+        result = self.service.save_placements("dev-data", {"changes": [move, swap], "revisions": revisions}, campaign_id)
+        self.assertEqual({"changed": 2}, result)
+        original.reload()
+        self.assertEqual(second, original.bootcamp_id)
+        self.assertEqual(first, BootcampParticipant.objects(candidate_id=self.ids[1]).get().bootcamp_id)
+        self.assertEqual(2, BootcampParticipant.objects.count())
+        with self.assertRaisesRegex(InterviewConflictError, "Bootcamp a changé"):
+            self.service.save_placements("dev-data", {"changes": [move, swap], "revisions": revisions}, campaign_id)
+
+        result = self.service.save_placements("dev-data", {
+            "changes": [
+                {"candidate_id": self.ids[2], "from_bootcamp_id": None, "to_bootcamp_id": first},
+                {"candidate_id": self.ids[1], "from_bootcamp_id": first, "to_bootcamp_id": None},
+            ],
+            "revisions": {first: 2},
+        }, campaign_id)
+        self.assertEqual({"changed": 2}, result)
+        self.assertEqual([self.ids[2]], BootcampParticipant.objects(bootcamp_id=first).distinct("candidate_id"))
+        self.assertEqual([self.ids[0]], BootcampParticipant.objects(bootcamp_id=second).distinct("candidate_id"))
+
+    def test_candidate_excluded_after_preselection_cannot_be_assigned(self):
+        self._validate_preselection()
+        bootcamp = self._create()
+        excluded, kept, other = self.ids[:3]
+        self.service.set_participants(bootcamp, {"candidate_ids": [kept], "revision": 0})
+
+        CandidatureService().update_candidature(excluded, {"status": "rejected"})
+        self.workspace.reload()
+        self.assertIn(excluded, self.workspace.preselection["selected"])
+        self.assertTrue(InterviewEvaluation.objects(candidature_id=excluded).count())
+
+        detail = self.service.detail("dev-data")
+        self.assertEqual([kept, other], [row["candidate_id"] for row in detail["candidates"]])
+        overview = next(row for row in self.service.overview() if row["formation"] == "dev-data")
+        self.assertEqual(2, overview["preselected"])
+
+        with self.assertRaisesRegex(InterviewValidationError, "toujours éligibles"):
+            self.service.set_participants(bootcamp, {"candidate_ids": [kept, excluded], "revision": 1})
+        self.assertEqual([kept], BootcampParticipant.objects(bootcamp_id=bootcamp).distinct("candidate_id"))
+        self.service.set_participants(bootcamp, {"candidate_ids": [kept, other], "revision": 1})
+        self.assertEqual({kept, other}, set(BootcampParticipant.objects(bootcamp_id=bootcamp).distinct("candidate_id")))
+
+    def test_launch_waits_for_reopened_preselection_to_be_validated_again(self):
+        self._validate_preselection()
+        bootcamp = self._create()
+        self.service.set_participants(bootcamp, {"candidate_ids": self.ids[:2], "revision": 0})
+        ranking = InterviewRankingService()
+        campaign = {"campaign_id": str(self.source.id)}
+        ranking.reopen("dev-data", {**campaign, "confirmed": True, "revision": 1}, self.admin)
+
+        launch = {"confirmed": True, "revision": 1}
+        with patch("app.services.email_outbox.EmailTransport", return_value=Mock(is_configured=True)):
+            with self.assertRaisesRegex(InterviewConflictError, "Validez la présélection"):
+                self.service.launch(bootcamp, launch, self.admin)
+            self.assertEqual("draft", Bootcamp.objects(id=bootcamp).get().status)
+            self.assertEqual(0, EmailJob.objects(kind="bootcamp_invitation", batch_key=bootcamp).count())
+
+            ranking.preselect("dev-data", {**campaign, "count": 1, "revision": 2}, self.admin)
+            ranking.validate("dev-data", {**campaign, "confirmed": True, "revision": 3}, self.admin)
+            self.assertEqual(1, self.service.launch(bootcamp, launch, self.admin)["pending"])
+
+        self.assertEqual("launched", Bootcamp.objects(id=bootcamp).get().status)
+        self.assertEqual(self.ids[0], EmailJob.objects(kind="bootcamp_invitation", batch_key=bootcamp).get().candidate_id)
 
     def test_launch_queues_invitations_and_coach_decides_manually(self):
         self._validate_preselection()
@@ -214,6 +306,51 @@ class BootcampServiceTest(unittest.TestCase):
                           listing[self.ids[0]]["interview_score"], listing[self.ids[0]]["final"]))
         self.assertEqual("pending", listing[self.ids[0]]["notification_status"])
         self.assertFalse(listing[self.ids[0]]["notified"])
+
+    def test_queued_result_waits_for_revalidation_even_if_decision_is_unchanged(self):
+        self._validate_preselection()
+        bootcamp = self._create()
+        self.service.set_participants(bootcamp, {"candidate_ids": self.ids[:1], "revision": 0})
+        transport = Mock(is_configured=True)
+        transport.send_html.return_value = {"sent": True}
+        times = [datetime.utcnow()]
+        worker = EmailOutbox(transport=transport, now=lambda: times[0])
+        results = FinalResultsService()
+
+        with patch("app.services.email_outbox.EmailTransport", return_value=transport):
+            self.service.launch(bootcamp, {"confirmed": True, "revision": 1}, self.admin)
+            times[0] = datetime.utcnow()
+            self.assertTrue(worker.run_once())
+            transport.send_html.reset_mock()
+            self.service.coach_decide(bootcamp, self.ids[0], {"decision": "retained"}, self.coach)
+            self.service.coach_submit(bootcamp, {"confirmed": True}, self.coach)
+            results.validate("dev-data", {"confirmed": True, "revision": 0}, self.admin)
+            results.send("dev-data", {"confirmed": True, "candidate_ids": self.ids[:1], "revision": 1}, self.admin)
+
+            revision = Bootcamp.objects(id=bootcamp).get().revision
+            self.service.reopen_results(bootcamp, {"revision": revision})
+            times[0] = datetime.utcnow()
+            self.assertTrue(worker.run_once())
+            transport.send_html.assert_not_called()
+            job = EmailJob.objects(kind="final_result").get()
+            self.assertEqual(("pending", 0), (job.status, job.attempts))
+            self.assertFalse(worker.run_once())
+
+            self.service.coach_submit(bootcamp, {"confirmed": True}, self.coach)
+            self.assertTrue(results.get("dev-data")["changed_since_validation"])
+            with self.assertRaisesRegex(InterviewConflictError, "validez de nouveau"):
+                results.retry("dev-data", {})
+            times[0] += timedelta(minutes=1)
+            self.assertTrue(worker.run_once())
+            transport.send_html.assert_not_called()
+
+            results.validate("dev-data", {"confirmed": True, "revision": 2}, self.admin)
+            times[0] += timedelta(minutes=1)
+            self.assertTrue(worker.run_once())
+            transport.send_html.assert_called_once()
+            job.reload()
+            self.assertEqual(("sent", 1), (job.status, job.attempts))
+            self.assertFalse(worker.run_once())
 
     def test_a_validator_can_also_be_coach(self):
         dual = self._user("double@example.com", "validator", ["dev-data"])
