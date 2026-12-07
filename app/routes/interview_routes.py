@@ -53,7 +53,7 @@ def get_interview_overview():
     try:
         campaign_id = request.args.get("campaign_id") or None
         return jsonify({
-            "success": True, "data": referential_service.overview(campaign_id),
+            "success": True, "data": referential_service.overview(campaign_id, published_default=campaign_id is None),
             "campaigns": referential_service.overview_campaigns(), "campaign_id": campaign_id,
         }), 200
     except InterviewError as error:
