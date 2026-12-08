@@ -94,6 +94,7 @@ class ExpiringTestCache:
                 "duration",
                 "totalQuestions",
                 "status",
+                "translations",
             ).first()
             if test:
                 with self.lock:
@@ -350,6 +351,9 @@ class TestAccessService:
             ),
             "status": test.status,
         }
+        english = (getattr(test, "translations", None) or {}).get("en") or {}
+        if isinstance(english.get("title"), str) and english["title"]:
+            metadata["translations"] = {"en": {"title": english["title"]}}
         logger.info(
             "Public test metadata served test_id=%s duration_ms=%s",
             test_id,

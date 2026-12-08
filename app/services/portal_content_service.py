@@ -4,6 +4,7 @@ from bson import ObjectId
 from mongoengine.errors import ValidationError
 
 from app.models.portal_content import PortalContent
+from app.services.translation_fields import english_editorial_copy
 
 
 class PortalContentServiceError(Exception):
@@ -19,6 +20,7 @@ class PortalContentService:
         "title",
         "summary",
         "body",
+        "translations",
         "category",
         "image_url",
         "link_label",
@@ -136,6 +138,11 @@ class PortalContentService:
 
     @staticmethod
     def _normalize_value(key, value):
+        if key == "translations":
+            try:
+                return english_editorial_copy(value, {"title": 180, "summary": 280, "body": 20000, "category": 80, "linkLabel": 180})
+            except ValueError as error:
+                raise PortalContentServiceError(str(error)) from error
         if key == "priority":
             try:
                 return int(value or 0)

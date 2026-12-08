@@ -51,6 +51,17 @@ class ApplicationServiceTest(unittest.TestCase):
         with self.assertRaises(ApplicationValidationError):
             self.service._normalize_and_validate_identity(data)
 
+    def test_startup_gambian_numbers_keep_their_national_format_and_country_prefix(self):
+        for phone in ["3012345", "870123456"]:
+            with self.subTest(phone=phone):
+                data = {"email": "synthetic@example.org", "phone": phone, "phoneCountry": "+220"}
+                self.service._normalize_and_validate_identity(data)
+                self.assertEqual(phone, data["phone"])
+                self.assertEqual("+220" + phone, data["fullPhone"])
+        for phone in ["301234", "30123456", "890123456"]:
+            with self.subTest(invalid=phone), self.assertRaises(ApplicationValidationError):
+                self.service._normalize_and_validate_identity({"email": "synthetic@example.org", "phone": phone, "phoneCountry": "+220"})
+
     @patch(
         "app.services.applications.base_application_service.remove_files"
     )

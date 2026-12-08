@@ -157,7 +157,7 @@ class BaseApplicationService:
             data["emailAlternate"] = alternate_email
 
         normalized_phone = normalize_phone(data.get("phone"))
-        validate_phone(normalized_phone)
+        validate_phone(normalized_phone, data.get("phoneCountry"))
         full_phone = f"{data.get('phoneCountry', '')}{normalized_phone}"
         if self.model.check_phone_exists(full_phone):
             raise ApplicationValidationError(

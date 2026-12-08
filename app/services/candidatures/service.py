@@ -21,7 +21,7 @@ from app.services.trainings.catalog import require_training
 from app.services.trainings.age_rules import midnight, parse_age_rule, rule_bounds
 from app.services.trainings.schema import TrainingCatalogError
 from app.services.tests.formation_catalog import formation_values
-from app.services.candidatures.residence import canonical_residence
+from app.services.candidatures.residence import canonical_residence, site_country_code
 from app.services.trainings.sites import require_site
 
 logger = logging.getLogger(__name__)
@@ -83,9 +83,6 @@ class CandidatureService:
         birth_date = self._validate_submission(data, today=now.date())
         training, campaign_id = self._assert_submission_open(data.get("desired_training"))
         self._assert_age_eligible(training, birth_date, now.date())
-        residence = canonical_residence(data.get("region_of_residence"))
-        if not residence:
-            raise CandidatureServiceError("Choisissez une région / localité de résidence valide.")
         try:
             now = self.now()
             if now.tzinfo is None:
@@ -94,6 +91,9 @@ class CandidatureService:
             site = require_site(data.get("training_site"), now=now)
         except TrainingCatalogError as error:
             raise CandidatureServiceError(str(error), error.status_code) from error
+        residence = canonical_residence(data.get("region_of_residence"), site_country_code(site))
+        if not residence:
+            raise CandidatureServiceError("Choisissez une région / localité de résidence valide pour le pays du site sélectionné.")
         if site["code"] not in training["siteIds"]:
             raise CandidatureServiceError("Cette formation n'est pas proposée sur le site choisi. Choisissez une autre formation ou un autre site.")
         if training["femaleOnly"] and str(data.get("gender", "")).strip().casefold() not in {"female", "femme", "f", "feminin", "féminin"}:

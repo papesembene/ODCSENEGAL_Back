@@ -2,6 +2,7 @@
 
 import re
 import unicodedata
+from app.services.translation_fields import english_editorial_copy
 
 
 class TrainingCatalogError(ValueError):
@@ -26,7 +27,7 @@ def training_code(title):
 TEXT_FIELDS = {"title": 200, "description": 10000, "level": 500, "careers": 3000,
                "location": 300, "startDate": 100, "endDate": 100, "imageUrl": 1000}
 EDITABLE_FIELDS = {*TEXT_FIELDS, "skills", "durationMonths", "femaleOnly", "status", "displayOrder",
-                   "siteIds"}
+                   "siteIds", "translations"}
 
 
 def validate_training(payload, previous=None):
@@ -38,6 +39,12 @@ def validate_training(payload, previous=None):
     if unknown:
         raise TrainingCatalogError("Champ non modifiable : " + ", ".join(sorted(unknown)))
     data = {**(previous or {}), **{key: value for key, value in payload.items() if key in EDITABLE_FIELDS}}
+    if "translations" in data:
+        try:
+            data["translations"] = english_editorial_copy(data["translations"],
+                {"title": 200, "description": 10000, "skills": 500, "careers": 3000}, list_fields=("skills",))
+        except ValueError as error:
+            raise TrainingCatalogError(str(error)) from error
     for field, limit in TEXT_FIELDS.items():
         value = data.get(field, "")
         if not isinstance(value, str) or len(value.strip()) > limit:
