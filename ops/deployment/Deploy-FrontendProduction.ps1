@@ -144,7 +144,7 @@ $candidateTouched = $false
 $iisChanged = $false
 $committed = $false
 try {
-    & robocopy $source $release /E /COPY:DAT /R:1 /W:1 /XD .git .next node_modules .turbo ops-logs /XF .env.local .env.development.local .env.production.local next.config.mjs | Out-Null
+    & robocopy $source $release /E /COPY:DAT /R:1 /W:1 /XD .git .next .next-browser-check node_modules .turbo ops-logs /XF .env.local .env.development.local .env.production.local next.config.mjs | Out-Null
     if ($LASTEXITCODE -gt 7) { throw "Copie du frontend echouee (robocopy $LASTEXITCODE)." }
     Copy-Item -LiteralPath $productionEnv -Destination (Join-Path $release '.env.production.local')
     $nextConfig = Get-Content -LiteralPath (Join-Path $source 'next.config.mjs') -Raw
