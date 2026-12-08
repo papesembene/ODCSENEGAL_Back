@@ -23,6 +23,7 @@ from app.services.trainings.schema import TrainingCatalogError
 from app.services.tests.formation_catalog import formation_values
 from app.services.candidatures.residence import canonical_residence, site_country_code
 from app.services.trainings.sites import require_site
+from app.services.candidatures.identity import identity_values, typed_identity_number
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,10 @@ class CandidatureService:
             now = now.replace(tzinfo=timezone.utc)
         now = now.astimezone(timezone.utc)
         birth_date = self._validate_submission(data, today=now.date())
+        try:
+            identity_type, identity_number = identity_values(data)
+        except ValueError as error:
+            raise CandidatureServiceError(str(error)) from error
         training, campaign_id = self._assert_submission_open(data.get("desired_training"))
         self._assert_age_eligible(training, birth_date, now.date())
         try:
@@ -108,7 +113,7 @@ class CandidatureService:
                 "Un utilisateur avec cet email existe déjà",
             )
         if self.repository.find_by_identity_number(
-            data["cni_or_passport_number"],
+            identity_number,
         ):
             raise CandidatureServiceError(
                 "Un utilisateur avec ce numéro CNI/passeport existe déjà",
@@ -144,7 +149,8 @@ class CandidatureService:
             date_of_birth=birth_date,
             place_of_birth=data["place_of_birth"],
             gender=data["gender"],
-            cni_or_passport_number=data["cni_or_passport_number"],
+            cni_or_passport_number=identity_number,
+            **({"id_type": identity_type} if identity_type else {}),
             nationality=data["nationality"],
             region_of_residence=residence,
             current_structure=data.get("current_structure", ""),
@@ -204,7 +210,7 @@ class CandidatureService:
                 f"Erreur de validation des données : {error}",
             ) from error
 
-    def check_unique(self, field, value):
+    def check_unique(self, field, value, id_type=None):
         if not field or not value:
             raise CandidatureServiceError(
                 "Les paramètres field et value sont requis",
@@ -214,6 +220,11 @@ class CandidatureService:
                 self.repository.find_by_email(normalize_email(value)),
             )
         if field == "cni_or_passport_number":
+            if id_type is not None:
+                try:
+                    value = typed_identity_number(id_type, value)
+                except ValueError as error:
+                    raise CandidatureServiceError(str(error)) from error
             return bool(
                 self.repository.find_by_identity_number(value),
             )

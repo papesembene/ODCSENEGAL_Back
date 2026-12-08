@@ -118,7 +118,8 @@ def check_unique():
         ), 429
 
     try:
-        exists = candidature_service.check_unique(field, value)
+        document_type = {"id_type": request.args["id_type"]} if "id_type" in request.args else {}
+        exists = candidature_service.check_unique(field, value, **document_type)
     except CandidatureServiceError as error:
         return candidature_error_response(error)
     return jsonify(exists=exists)
