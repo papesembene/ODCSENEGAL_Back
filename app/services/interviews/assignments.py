@@ -1,12 +1,10 @@
-"""Candidate assignments are stored on the interview evaluations, one indexed document per candidate.
+"""Current assignments and a read-only view of older embedded interview assignments.
 
-The referential workspace (InterviewCampaign.distribution) keeps only settings: the selected validators
-with their slot and Teams link, the remaining links and the dispatch schedule. Assignment lists used to
-live inside that document; they grew with every candidate and were rewritten on each change, so
-`migrate_workspace` moves them to the evaluations once, the first time an older workspace is opened.
+Browsing an older workspace never converts it, recreates a slot, or rewrites its history.
+New campaign workspaces store their assignments on the evaluations.
 """
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from bson import ObjectId
 from pymongo import UpdateOne
@@ -15,6 +13,7 @@ from app.models.candidature import Candidature
 from app.models.interview import InterviewCampaign, InterviewEvaluation, InterviewSlot
 from app.services.interviews.query_service import InterviewQueryService
 from app.services.interviews.scheduling import LEGACY_MINUTES
+from app.services.interviews.exceptions import InterviewValidationError
 
 
 BATCH = 500
@@ -24,51 +23,136 @@ def _assigned(workspace_id):
     return InterviewEvaluation.objects(campaign_id=workspace_id, validator_id__ne=None)
 
 
+def has_legacy_assignments(workspace):
+    validators = (workspace.distribution or {}).get("validators") or {}
+    return isinstance(validators, dict) and any(
+        isinstance(item, dict) and ("candidates" in item or "slots" in item)
+        for item in validators.values()
+    )
+
+
+def assert_writable_workspace(workspace):
+    key = getattr(workspace, "referential_key", None)
+    campaign_id = getattr(workspace, "candidature_campaign_id", None)
+    expected = f"{getattr(workspace, 'formation', '')}:{campaign_id}"
+    if (not isinstance(key, str) or not campaign_id or key != expected or has_legacy_assignments(workspace)):
+        raise InterviewValidationError("Les entretiens historiques sont conservés en lecture seule.")
+
+
+def _legacy_start(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc).replace(tzinfo=None) if parsed.tzinfo is not None else parsed
+
+
+def legacy_entries(workspace):
+    """Read legacy membership and schedules without requiring a candidate or slot document."""
+    config = workspace.distribution or {}
+    validators = config.get("validators") or {}
+    if not isinstance(validators, dict):
+        return {}
+    default_start = _legacy_start(config.get("starts_at"))
+    entries = {}
+    for validator_id, item in validators.items():
+        if not isinstance(item, dict):
+            continue
+        slots = item.get("slots") or {}
+        slots = slots if isinstance(slots, dict) else {}
+        candidates = item.get("candidates") or []
+        if not isinstance(candidates, (list, tuple)):
+            continue
+        for candidate_id in candidates:
+            if not isinstance(candidate_id, str) or not candidate_id:
+                continue
+            slot = slots.get(candidate_id)
+            slot = slot if isinstance(slot, dict) else {}
+            start = _legacy_start(slot.get("at")) or default_start
+            minutes = slot.get("minutes")
+            if type(minutes) is not int or minutes <= 0:
+                minutes = LEGACY_MINUTES if start else None
+            entries[candidate_id] = {"validator_id": validator_id, "scheduled_at": start,
+                                     "scheduled_minutes": minutes}
+    return entries
+
+
+def _workspace_entries(workspace_id, workspace=None):
+    if workspace is None:
+        workspace = InterviewCampaign.objects(id=workspace_id).only("distribution").first()
+    entries = legacy_entries(workspace) if workspace else {}
+    for row in _assigned(workspace_id).only(
+        "candidature_id", "validator_id", "scheduled_at", "scheduled_minutes",
+    ).as_pymongo():
+        previous = entries.get(row["candidature_id"], {})
+        same_validator = previous.get("validator_id") == row["validator_id"]
+        entries[row["candidature_id"]] = {
+            "validator_id": row["validator_id"],
+            "scheduled_at": row.get("scheduled_at") or (previous.get("scheduled_at") if same_validator else None),
+            "scheduled_minutes": row.get("scheduled_minutes") or (previous.get("scheduled_minutes") if same_validator else None),
+        }
+    return entries
+
+
 def assignment_map(workspace_id):
     """{candidate id: validator id} for every assigned candidate of a workspace."""
     if not workspace_id:
         return {}
-    return {row["candidature_id"]: row["validator_id"] for row in _assigned(workspace_id).only(
-        "candidature_id", "validator_id",
-    ).as_pymongo()}
+    return {candidate_id: row["validator_id"] for candidate_id, row in _workspace_entries(workspace_id).items()}
 
 
 def counts(workspace_id):
     """Number of candidates per validator, computed by the database."""
     if not workspace_id:
         return {}
+    workspace = InterviewCampaign.objects(id=workspace_id).only("distribution").first()
+    if workspace and has_legacy_assignments(workspace):
+        result = {}
+        for row in _workspace_entries(workspace_id, workspace).values():
+            validator_id = row["validator_id"]
+            result[validator_id] = result.get(validator_id, 0) + 1
+        return result
     pipeline = [{"$group": {"_id": "$validator_id", "count": {"$sum": 1}}}]
     return {row["_id"]: row["count"] for row in _assigned(workspace_id).aggregate(pipeline)}
 
 
 def validator_candidates(workspace_id, validator_id):
-    return list(_assigned(workspace_id).filter(validator_id=validator_id).distinct("candidature_id"))
+    return [candidate_id for candidate_id, assigned_validator in assignment_map(workspace_id).items()
+            if assigned_validator == validator_id]
 
 
 def validator_rows(workspace_id, validator_id):
     """(start, candidate id, minutes) of a validator's interviews in a workspace, earliest first."""
-    rows = [(row.get("scheduled_at"), row["candidature_id"], row.get("scheduled_minutes"))
-            for row in _assigned(workspace_id).filter(validator_id=validator_id).only(
-                "candidature_id", "scheduled_at", "scheduled_minutes",
-            ).as_pymongo()]
+    rows = [(row["scheduled_at"], candidate_id, row["scheduled_minutes"])
+            for candidate_id, row in _workspace_entries(workspace_id).items() if row["validator_id"] == validator_id]
     return sorted(rows, key=lambda row: (row[0] is None, row[0] or datetime.min, row[1]))
 
 
 def busy(validator_id, *, exclude=None):
     """Intervals already booked for a validator in every referential; `exclude` is a (workspace, candidate) pair."""
-    for workspace in InterviewCampaign.objects(
-        __raw__={f"distribution.validators.{validator_id}.candidates": {"$exists": True}},
-    ):
-        migrate_workspace(workspace)
-    intervals = []
+    booked = {}
     for row in InterviewEvaluation.objects(validator_id=validator_id, scheduled_at__ne=None).only(
         "campaign_id", "candidature_id", "scheduled_at", "scheduled_minutes",
     ).as_pymongo():
         if exclude and (row["campaign_id"], row["candidature_id"]) == exclude:
             continue
         start = row["scheduled_at"]
-        intervals.append((start, start + timedelta(minutes=row.get("scheduled_minutes") or LEGACY_MINUTES)))
-    return intervals
+        booked[(row["campaign_id"], row["candidature_id"])] = (
+            start, start + timedelta(minutes=row.get("scheduled_minutes") or LEGACY_MINUTES),
+        )
+    for workspace in InterviewCampaign.objects(
+        __raw__={f"distribution.validators.{validator_id}.candidates": {"$exists": True}},
+    ).only("distribution"):
+        workspace_id = str(workspace.id)
+        for candidate_id, row in _workspace_entries(workspace_id, workspace).items():
+            key = (workspace_id, candidate_id)
+            start = row["scheduled_at"]
+            if row["validator_id"] != validator_id or not start or (exclude and key == exclude):
+                continue
+            booked[key] = (start, start + timedelta(minutes=row["scheduled_minutes"] or LEGACY_MINUTES))
+    return list(booked.values())
 
 
 def _ensure_slot(workspace, validator_id, item, entries, now):
@@ -90,6 +174,7 @@ def assign(workspace, validator_id, item, entries):
     """Assign (candidate id, start, minutes) entries to a validator; existing evaluations are moved, others created."""
     if not entries:
         return
+    assert_writable_workspace(workspace)
     now = datetime.utcnow()
     workspace_id = str(workspace.id)
     _ensure_slot(workspace, validator_id, item, entries, now)
@@ -115,30 +200,5 @@ def assign(workspace, validator_id, item, entries):
 
 
 def migrate_workspace(workspace):
-    """Move legacy assignment lists from the workspace document to the evaluations. Idempotent; returns True if done."""
-    config = workspace.distribution or {}
-    validators = config.get("validators") or {}
-    if not any("candidates" in item or "slots" in item for item in validators.values()):
-        return False
-    legacy_start = datetime.fromisoformat(config["starts_at"]) if config.get("starts_at") else None
-    for validator_id, item in validators.items():
-        slots = item.get("slots") or {}
-        entries = []
-        for candidate_id in item.get("candidates") or []:
-            slot = slots.get(candidate_id)
-            if slot:
-                entries.append((candidate_id, datetime.fromisoformat(slot["at"]), slot["minutes"]))
-            else:
-                entries.append((candidate_id, legacy_start, LEGACY_MINUTES if legacy_start else None))
-        if entries and item.get("slot_id"):
-            assign(workspace, validator_id, item, entries)
-    cleaned = {**config, "validators": {
-        validator_id: {key: value for key, value in item.items() if key not in {"candidates", "slots"}}
-        for validator_id, item in validators.items()
-    }}
-    # Same revision on purpose: the meaning of the settings does not change, open pages stay valid.
-    InterviewCampaign.objects(id=workspace.id, distribution__revision=config.get("revision")).update_one(
-        set__distribution=cleaned,
-    )
-    workspace.distribution = cleaned
-    return True
+    """Legacy conversion is disabled: historic interview records must not change."""
+    raise InterviewValidationError("La conversion des entretiens historiques est désactivée ; leur lecture ne modifie aucune donnée.")

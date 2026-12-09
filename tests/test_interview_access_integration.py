@@ -98,6 +98,14 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
         ).save()
         for campaign in (past, archived, upcoming):
             self.addCleanup(campaign.delete)
+        previous = InterviewCampaign(
+            name="Entretiens de la promotion précédente", formation=formation,
+            referential_key=f"{formation}:{archived.id}", candidature_campaign_id=str(archived.id),
+            distribution={"revision": 7, "validators": {"v1": {
+                "slot_id": str(ObjectId()), "candidates": [str(ObjectId())], "slots": {},
+            }}},
+        ).save()
+        previous_document = InterviewCampaign._get_collection().find_one({"_id": previous.id})
 
         administrator = SimpleNamespace(id=ObjectId(), admin_type="super_admin", is_admin=True, profile_data={})
         with patch("app.utils.auth_decorators.AuthService.verify_token", return_value=administrator):
@@ -107,8 +115,31 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             self.assertEqual((str(past.id), "closed"),
                              (row["candidature_campaign"]["id"], row["candidature_campaign"]["lifecycle_status"]))
             detail = f"referentials/{formation}"
-            self.assertEqual(str(past.id), self.get(detail).json["data"]["candidature_campaign"]["id"])
-            self.assertEqual(str(archived.id), self.get(f"{detail}?campaign_id={archived.id}").json["data"]["candidature_campaign"]["id"])
+            current = self.get(detail).json["data"]
+            self.assertEqual(str(past.id), current["candidature_campaign"]["id"])
+            self.assertEqual("", current["workspace_id"])
+            self.assertFalse(current["read_only"])
+            history = self.get(f"{detail}?campaign_id={archived.id}").json["data"]
+            self.assertEqual(str(archived.id), history["candidature_campaign"]["id"])
+            self.assertTrue(history["read_only"])
+            self.assertEqual(1, history["assigned"])
+            blocked = self.client.post(f"/api/admin/interviews/{detail}", headers=self.headers, json={
+                "action": "prepare_questions", "campaign_id": str(archived.id),
+            })
+            self.assertEqual(400, blocked.status_code, blocked.json)
+            archived.update(
+                set__status="published", set__start_at=now - timedelta(days=380), set__end_at=now - timedelta(days=370),
+            )
+            previous_promotion = self.get(f"{detail}?campaign_id={archived.id}").json["data"]
+            self.assertTrue(previous_promotion["read_only"])
+            blocked = self.client.post(f"/api/admin/interviews/{detail}", headers=self.headers, json={
+                "action": "prepare_questions", "campaign_id": str(archived.id),
+            })
+            self.assertEqual(400, blocked.status_code, blocked.json)
+            archived.update(set__status="archived")
+            self.assertEqual(previous_document, InterviewCampaign._get_collection().find_one({"_id": previous.id}))
+            self.assertEqual(0, InterviewEvaluation.objects(campaign_id=str(previous.id)).count())
+            self.assertFalse(InterviewCampaign.objects(candidature_campaign_id=str(past.id)).first())
 
             past.update(set__status="archived")
             future = self.get(detail).json["data"]["candidature_campaign"]

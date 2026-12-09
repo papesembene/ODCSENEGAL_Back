@@ -83,8 +83,8 @@ class FinalResultsService:
     def __init__(self, referentials=None):
         self.referentials = referentials or ReferentialInterviews()
 
-    def _context(self, formation, campaign_id):
-        workspace, training, source = self.referentials._workspace(formation, campaign_id=campaign_id)
+    def _context(self, formation, campaign_id, *, writable=False):
+        workspace, training, source = self.referentials._workspace(formation, campaign_id=campaign_id, writable=writable)
         if not workspace or not source:
             raise InterviewValidationError("Aucun entretien organisé pour ce référentiel et cette campagne.")
         bootcamps = {str(item.id): item for item in Bootcamp.objects(formation=training["code"], candidature_campaign_id=str(source.id))}
@@ -228,7 +228,7 @@ class FinalResultsService:
     def validate(self, formation, data, admin):
         if not isinstance(data, dict) or data.get("confirmed") is not True:
             raise InterviewValidationError("Confirmez la validation des résultats.")
-        workspace, _, _, bootcamps, participants = self._context(formation, data.get("campaign_id"))
+        workspace, _, _, bootcamps, participants = self._context(formation, data.get("campaign_id"), writable=True)
         open_bootcamps = [item.title for item in bootcamps.values() if item.status == "launched"]
         if open_bootcamps:
             raise InterviewValidationError("Résultats non soumis par le coach : " + ", ".join(open_bootcamps) + ".")
@@ -248,7 +248,7 @@ class FinalResultsService:
     def save_templates(self, formation, data, admin):
         if not isinstance(data, dict):
             raise InterviewValidationError("Modèles invalides.")
-        workspace, _, _, _, _ = self._context(formation, data.get("campaign_id"))
+        workspace, _, _, _, _ = self._context(formation, data.get("campaign_id"), writable=True)
         results = dict(workspace.final_results or {})
         results["templates"] = _templates(data.get("templates"))
         results["templates_updated"] = {"at": datetime.utcnow().isoformat() + "Z", "by": _actor(admin)}
@@ -276,7 +276,7 @@ class FinalResultsService:
         """Queue the result e-mail for the chosen candidates; already notified decisions are skipped."""
         if not isinstance(data, dict) or data.get("confirmed") is not True:
             raise InterviewValidationError("Confirmez l’envoi des résultats.")
-        workspace, training, _, bootcamps, participants = self._context(formation, data.get("campaign_id"))
+        workspace, training, _, bootcamps, participants = self._context(formation, data.get("campaign_id"), writable=True)
         results = dict(workspace.final_results or {})
         self._require_current_approval(results, bootcamps, participants)
         wanted = data.get("candidate_ids")
@@ -330,7 +330,7 @@ class FinalResultsService:
         return {"queued": len(operations), "skipped": skipped, "counts": counts}
 
     def retry(self, formation, data):
-        workspace, _, _, bootcamps, participants = self._context(formation, (data or {}).get("campaign_id"))
+        workspace, _, _, bootcamps, participants = self._context(formation, (data or {}).get("campaign_id"), writable=True)
         self._require_current_approval(workspace.final_results or {}, bootcamps, participants)
         outbox = EmailOutbox()
         jobs = EmailJob.objects(kind=RESULT_KIND, batch_key=str(workspace.id))

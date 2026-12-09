@@ -49,8 +49,8 @@ class InterviewRankingService:
     def __init__(self, referentials=None):
         self.referentials = referentials or ReferentialInterviews()
 
-    def _workspace(self, formation, campaign_id):
-        workspace, training, _ = self.referentials._workspace(formation, campaign_id=campaign_id)
+    def _workspace(self, formation, campaign_id, *, writable=False):
+        workspace, training, _ = self.referentials._workspace(formation, campaign_id=campaign_id, writable=writable)
         if not workspace:
             raise InterviewValidationError("Aucun entretien organisé pour ce référentiel et cette campagne.")
         return workspace, training
@@ -136,7 +136,7 @@ class InterviewRankingService:
 
         if not isinstance(data, dict) or data.get("confirmed") is not True:
             raise InterviewValidationError("Confirmez la réouverture de la présélection.")
-        workspace, _ = self._workspace(formation, data.get("campaign_id"))
+        workspace, _ = self._workspace(formation, data.get("campaign_id"), writable=True)
         selection = dict(workspace.preselection or {})
         if selection.get("status") != "validated":
             raise InterviewConflictError("La présélection n’est pas validée.")
@@ -173,7 +173,7 @@ class InterviewRankingService:
         """Select the N best validated interviews; a random draw settles ties at the threshold."""
         if not isinstance(data, dict):
             raise InterviewValidationError("Présélection invalide.")
-        workspace, _ = self._workspace(formation, data.get("campaign_id"))
+        workspace, _ = self._workspace(formation, data.get("campaign_id"), writable=True)
         current = workspace.preselection or {}
         self._editable(current)
         count = data.get("count")
@@ -201,7 +201,7 @@ class InterviewRankingService:
         """Swap a drawn tied candidate for a tied candidate who was not drawn."""
         if not isinstance(data, dict):
             raise InterviewValidationError("Remplacement invalide.")
-        workspace, _ = self._workspace(formation, data.get("campaign_id"))
+        workspace, _ = self._workspace(formation, data.get("campaign_id"), writable=True)
         selection = dict(workspace.preselection or {})
         self._editable(selection)
         tie = dict(selection.get("tie") or {})
@@ -222,7 +222,7 @@ class InterviewRankingService:
         """Freeze the pre-selection; the selected candidates become available for the Bootcamps."""
         if not isinstance(data, dict) or data.get("confirmed") is not True:
             raise InterviewValidationError("Confirmez la validation de la présélection.")
-        workspace, _ = self._workspace(formation, data.get("campaign_id"))
+        workspace, _ = self._workspace(formation, data.get("campaign_id"), writable=True)
         selection = dict(workspace.preselection or {})
         self._editable(selection)
         if not selection.get("selected"):

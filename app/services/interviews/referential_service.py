@@ -26,7 +26,7 @@ from app.services.interviews.query_service import InterviewQueryService
 from app.services.interviews import assignments
 from app.services.interviews.scheduling import LEGACY_MINUTES, normalize_schedule, plan_times
 from app.services.trainings.age_rules import parse_age_rule
-from app.services.trainings.catalog import get_catalog, require_training
+from app.services.trainings.catalog import find_training, get_catalog, require_training
 
 
 INVITATION_KIND = "interview_invitation"
@@ -58,25 +58,23 @@ class ReferentialInterviews:
         ).order_by("-start_at", "-id"))
 
     @staticmethod
-    def _default_source(sources, now):
-        published = [source for source in sources if source.status == "published"]
-        opened = next((source for source in published if source.end_at >= now), None)
-        return opened or next(iter(sources), None)
-
-    @staticmethod
     def _published_source(sources, now):
         published = [source for source in sources if source.status == "published"]
         opened = next((source for source in published if source.start_at <= now <= source.end_at), None)
         started = next((source for source in published if source.start_at <= now), None)
         return opened or started or min(published, key=lambda source: source.start_at, default=None)
 
-    def _workspace(self, formation, *, create=False, campaign_id=None, published_default=False):
+    def _workspace(self, formation, *, create=False, campaign_id=None, published_default=False, writable=False):
         # An empty identifier (page opened without ?campaign_id=) means the referential's default campaign.
         campaign_id = campaign_id or None
-        training = require_training(formation)
+        writable = writable or create
+        training = require_training(formation) if writable else find_training(formation)
+        if not training:
+            raise InterviewValidationError("Référentiel introuvable.")
         code = training["code"]
         now = datetime.utcnow()
         sources = self._sources(code, now, include_upcoming_published=published_default)
+        current = self._published_source(sources, now)
         source = None
         if campaign_id == LEGACY_CAMPAIGN:
             workspace = InterviewCampaign.objects(referential_key=code).first()
@@ -87,16 +85,19 @@ class ReferentialInterviews:
             if not source:
                 raise InterviewValidationError("Campagne de candidature indisponible pour ce référentiel.")
         else:
-            source = self._published_source(sources, now) if published_default else self._default_source(sources, now)
+            source = current
+            if not source and not (published_default or writable):
+                source = next(iter(sources), None)
 
         if campaign_id != LEGACY_CAMPAIGN:
             workspace = self._find_workspace(code, source) if source or not published_default else None
-        if workspace:
-            assignments.migrate_workspace(workspace)
+        if writable:
+            if create and not source and campaign_id is None:
+                raise InterviewValidationError("Ouvrez d’abord une campagne de candidature pour ce référentiel.")
+            if self._read_only(workspace, source, now=now, current=current):
+                raise InterviewValidationError("Les entretiens historiques sont conservés en lecture seule.")
         if workspace or not create:
             return workspace, training, source
-        if not source:
-            raise InterviewValidationError("Ouvrez d’abord une campagne de candidature pour ce référentiel.")
         key = f"{code}:{source.id}"
         try:
             return InterviewCampaign(
@@ -105,31 +106,32 @@ class ReferentialInterviews:
                 distribution={"revision": 0, "validators": {}},
             ).save(force_insert=True), training, source
         except NotUniqueError:
-            return InterviewCampaign.objects(referential_key=key).get(), training, source
+            workspace = InterviewCampaign.objects(referential_key=key).get()
+            if self._read_only(workspace, source, now=now, current=current):
+                raise InterviewValidationError("Les entretiens historiques sont conservés en lecture seule.")
+            return workspace, training, source
 
     @staticmethod
     def _find_workspace(code, source):
-        legacy = InterviewCampaign.objects(referential_key=code).first()
-        if not source:
-            return legacy
-        workspace = InterviewCampaign.objects(referential_key=f"{code}:{source.id}").first()
-        if workspace:
-            return workspace
-        if legacy and ReferentialInterviews._legacy_source_id(legacy) == str(source.id):
-            return legacy
-        return None
+        key = f"{code}:{source.id}" if source else code
+        return InterviewCampaign.objects(referential_key=key).first()
 
     @staticmethod
-    def _legacy_source_id(workspace):
-        assignments.migrate_workspace(workspace)
-        ids = set(assignments.assignment_map(str(workspace.id)))
-        if not ids:
-            return None
-        candidates = list(Candidature.objects(id__in=ids).only("candidature_campaign_id"))
-        sources = {candidate.candidature_campaign_id for candidate in candidates}
-        if len(candidates) == len(ids) and len(sources) == 1:
-            return sources.pop()
-        return None
+    def _read_only(workspace, source, *, now=None, current=None):
+        if not source or source.status != "published":
+            return True
+        now = now or datetime.utcnow()
+        if source.start_at > now:
+            return True
+        if current and current.start_at <= now and source.end_at < current.start_at:
+            return True
+        if workspace:
+            try:
+                assignments.assert_writable_workspace(workspace)
+            except InterviewValidationError:
+                return True
+            return workspace.candidature_campaign_id != str(source.id)
+        return False
 
     @staticmethod
     def _campaign_label(source, now):
@@ -162,6 +164,9 @@ class ReferentialInterviews:
         query = query.only(
             "status", "date_of_birth", "created_at", "first_name", "last_name", "email", "phone", "gender", "desired_training",
         ).order_by("created_at", "id")
+        if campaign_id is None and historical_ids is not None:
+            # Past assignments remain history even when a candidate is older or excluded today.
+            return list(query)
         rule = parse_age_rule(training.get("level"))
         return [candidate for candidate in query if InterviewEvaluationService._is_direct_candidate_eligible(candidate, rule)]
 
@@ -193,23 +198,22 @@ class ReferentialInterviews:
             code = training["code"]
             if chosen and chosen.formation not in (code, "all"):
                 continue
-            source = chosen
-            if not source:
-                sources = self._sources(code, now, include_upcoming_published=published_default)
-                source = self._published_source(sources, now) if published_default else self._default_source(sources, now)
+            sources = self._sources(code, now, include_upcoming_published=published_default)
+            current = self._published_source(sources, now)
+            source = chosen or current
+            if not source and not published_default:
+                source = next(iter(sources), None)
             if published_default and not source:
                 continue
             legacy = workspaces.get(code)
             workspace = workspaces.get(f"{code}:{source.id}") if source else legacy
-            if source and not workspace and legacy and self._legacy_source_id(legacy) == str(source.id):
-                workspace = legacy
             if training["status"] == "archived" or (training["status"] != "published" and not workspace):
                 continue
-            if workspace:
-                assignments.migrate_workspace(workspace)
             validators = workspace.distribution.get("validators", {}) if workspace else {}
             historical_ids = list(assignments.assignment_map(str(workspace.id))) if workspace else []
-            eligible = len(self._eligible(training, str(source.id) if source else None, historical_ids=historical_ids))
+            read_only = self._read_only(workspace, source, now=now, current=current)
+            candidate_campaign = str(source.id) if source else None
+            eligible = len(self._eligible(training, candidate_campaign, historical_ids=historical_ids))
             evaluations = InterviewEvaluation.objects(campaign_id=str(workspace.id)) if workspace else None
             completed = evaluations.filter(interview_progress_status="passe").count() if workspace else 0
             absent = evaluations.filter(interview_progress_status="absent").count() if workspace else 0
@@ -218,11 +222,13 @@ class ReferentialInterviews:
                 "candidature_campaign": self._campaign_label(source, now) if source else None,
                 "validators": len(validators), "assigned": len(historical_ids),
                 "completed": completed, "remaining": max(0, eligible - completed - absent),
+                "read_only": read_only,
             })
         return candidates
 
     @staticmethod
     def _save(workspace, revision, config):
+        assignments.assert_writable_workspace(workspace)
         if type(revision) is not int or revision != workspace.distribution.get("revision"):
             raise InterviewConflictError("Le référentiel a changé. Actualisez avant de recommencer.")
         config["revision"] = revision + 1
@@ -270,7 +276,7 @@ class ReferentialInterviews:
         return {"imported": len(additional_links)}
 
     def assign_links(self, formation, data):
-        workspace, training, _ = self._workspace(formation, campaign_id=data.get("campaign_id"))
+        workspace, training, _ = self._workspace(formation, campaign_id=data.get("campaign_id"), writable=True)
         if not workspace:
             raise InterviewValidationError("Importez d’abord les liens Teams.")
         config = workspace.distribution
@@ -298,7 +304,7 @@ class ReferentialInterviews:
         """Preview (preview=true) or confirm (same seed) a random, balanced dispatch with individual times."""
         if not isinstance(data, dict):
             raise InterviewValidationError("Répartition invalide.")
-        workspace, training, source = self._workspace(formation, campaign_id=data.get("campaign_id"))
+        workspace, training, source = self._workspace(formation, campaign_id=data.get("campaign_id"), writable=True)
         if not workspace or not source:
             raise InterviewValidationError("Configurez les validateurs et les liens Teams.")
         config = workspace.distribution
@@ -377,7 +383,7 @@ class ReferentialInterviews:
         """Replace one validator's Teams link by hand, as long as no invitation carrying the old link has left."""
         if not isinstance(data, dict):
             raise InterviewValidationError("Lien Teams invalide.")
-        workspace, _, _ = self._workspace(formation, campaign_id=data.get("campaign_id"))
+        workspace, _, _ = self._workspace(formation, campaign_id=data.get("campaign_id"), writable=True)
         if not workspace:
             raise InterviewValidationError("Configurez d’abord les validateurs du référentiel.")
         config = workspace.distribution
@@ -405,7 +411,7 @@ class ReferentialInterviews:
         """Queue one planning e-mail per validator; an unchanged planning is not sent twice."""
         if not isinstance(data, dict) or data.get("confirmed") is not True:
             raise InterviewValidationError("Confirmez l’envoi des plannings.")
-        workspace, training, _ = self._workspace(formation, campaign_id=data.get("campaign_id"))
+        workspace, training, _ = self._workspace(formation, campaign_id=data.get("campaign_id"), writable=True)
         if not workspace:
             raise InterviewValidationError("Aucune répartition pour ce référentiel.")
         outbox = ValidatorScheduleOutbox()
@@ -422,7 +428,7 @@ class ReferentialInterviews:
         """
         if not isinstance(data, dict):
             raise InterviewValidationError("Affectation invalide.")
-        workspace, training, source = self._workspace(formation, campaign_id=data.get("campaign_id"))
+        workspace, training, source = self._workspace(formation, campaign_id=data.get("campaign_id"), writable=True)
         if not workspace or not source:
             raise InterviewValidationError("Configurez d’abord les validateurs du référentiel.")
         config = workspace.distribution
@@ -489,6 +495,9 @@ class ReferentialInterviews:
 
     def get(self, formation, search="", page=1, *, group=None, groups_only=False, campaign_id=None):
         workspace, training, source = self._workspace(formation, campaign_id=campaign_id, published_default=True)
+        now = datetime.utcnow()
+        sources = self._sources(training["code"], now, include_upcoming_published=True)
+        read_only = self._read_only(workspace, source, now=now, current=self._published_source(sources, now))
         config = workspace.distribution if workspace else {"revision": 0, "validators": {}}
         available = self._validators(training["code"])
         validators = config["validators"]
@@ -496,7 +505,8 @@ class ReferentialInterviews:
         workspace_key = str(workspace.id) if workspace else ""
         assigned_to = assignments.assignment_map(workspace_key)
         assigned_counts = assignments.counts(workspace_key)
-        candidates = self._eligible(training, str(source.id) if source else None, historical_ids=list(assigned_to))
+        candidate_campaign = str(source.id) if source else None
+        candidates = self._eligible(training, candidate_campaign, historical_ids=list(assigned_to))
         eligible_count = len(candidates)
         eligible_ids = {str(candidate.id) for candidate in candidates}
         search_term = search.casefold()
@@ -534,6 +544,7 @@ class ReferentialInterviews:
         evaluations = {item.candidature_id: item for item in InterviewEvaluation.objects(campaign_id=workspace_id, candidature_id__in=ids).only(
             "id", "candidature_id", "questionnaire", "interview_progress_status", "final_status", "scheduled_at",
         )} if workspace and ids else {}
+        legacy = assignments.legacy_entries(workspace) if workspace else {}
         jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key=workspace_id) if workspace else None
         # A moved candidate has several invitations: the most recent one gives the current status.
         emails = {job.candidate_id: job.status for job in jobs.filter(candidate_id__in=ids, status__ne="cancelled").order_by("created_at").only(
@@ -544,6 +555,7 @@ class ReferentialInterviews:
             candidate_id = str(candidate.id)
             validator_id = assigned_to.get(candidate_id)
             item = evaluations.get(candidate_id)
+            scheduled_at = item.scheduled_at if item and item.scheduled_at else legacy.get(candidate_id, {}).get("scheduled_at")
             records.append({
                 "id": candidate_id, "candidate_snapshot": {
                     **InterviewQueryService.build_candidate_snapshot(candidate), **details.get(candidate_id, {}),
@@ -551,20 +563,18 @@ class ReferentialInterviews:
                 "evaluation_id": str(item.id) if item else None, "final_status": item.final_status if item else None,
                 "score": (item.questionnaire.get("scores") or {}).get("global") if item else None,
                 "status": self._record_status(item, validator_id, emails.get(candidate_id)),
-                "scheduled_at": item.scheduled_at.isoformat(timespec="minutes") if validator_id and item and item.scheduled_at else None,
+                "scheduled_at": scheduled_at.isoformat(timespec="minutes") if validator_id and scheduled_at else None,
                 "validator": known_validators.get(validator_id, {}).get("name", "Compte indisponible") if validator_id else None,
                 "email_status": emails.get(candidate_id),
             })
         candidate_page = {"candidates": records, "total": total, "page": page}
         if group is not None:
-            return {**candidate_page, "page_size": page_size}
+            return {**candidate_page, "page_size": page_size, "read_only": read_only}
 
-        now = datetime.utcnow()
-        campaign_options = [self._campaign_label(item, now) for item in self._sources(training["code"], now)]
+        campaign_options = [self._campaign_label(item, now) for item in sources]
         selected_campaign = self._campaign_label(source, now) if source else None
         legacy = workspace if workspace and not source else InterviewCampaign.objects(referential_key=training["code"]).first()
-        legacy_source = self._legacy_source_id(legacy) if legacy else None
-        if legacy and (campaign_id == LEGACY_CAMPAIGN or not any(item["id"] == legacy_source for item in campaign_options)):
+        if legacy:
             historical = {"id": LEGACY_CAMPAIGN, "title": "Historique des entretiens", "promotion": "", "is_open": False}
             campaign_options.append(historical)
             if not source and workspace:
@@ -586,6 +596,7 @@ class ReferentialInterviews:
                            for user_id, item in validators.items()],
             "candidate_groups": candidate_groups, "candidature_campaign": selected_campaign,
             "candidature_campaigns": campaign_options, **candidate_page,
+            "read_only": read_only,
         }
 
     @staticmethod
@@ -600,7 +611,7 @@ class ReferentialInterviews:
     def notify(self, formation, data):
         if not isinstance(data, dict):
             raise InterviewValidationError("Confirmez l’envoi des convocations.")
-        workspace, training, _ = self._workspace(formation, campaign_id=data.get("campaign_id"))
+        workspace, training, _ = self._workspace(formation, campaign_id=data.get("campaign_id"), writable=True)
         if not workspace or data.get("confirmed") is not True:
             raise InterviewValidationError("Confirmez l’envoi des convocations.")
         if data.get("revision") != workspace.distribution["revision"]:

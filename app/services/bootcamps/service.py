@@ -71,8 +71,8 @@ class BootcampService:
 
     # ----- shared helpers -------------------------------------------------------------------------
 
-    def _workspace(self, formation, campaign_id):
-        workspace, training, source = self.referentials._workspace(formation, campaign_id=campaign_id)
+    def _workspace(self, formation, campaign_id, *, writable=False):
+        workspace, training, source = self.referentials._workspace(formation, campaign_id=campaign_id, writable=writable)
         if not workspace or not source:
             raise InterviewValidationError("Aucun entretien organisé pour ce référentiel et cette campagne.")
         return workspace, training, source
@@ -100,11 +100,14 @@ class BootcampService:
         return {str(user.id): {"id": str(user.id), "name": _name(user), "email": user.email}
                 for user in users.only("id", "first_name", "last_name", "email").order_by("first_name", "last_name")}
 
-    @staticmethod
-    def _bootcamp(bootcamp_id):
+    def _bootcamp(self, bootcamp_id, *, writable=False):
         bootcamp = Bootcamp.objects(id=bootcamp_id).first() if ObjectId.is_valid(bootcamp_id) else None
         if not bootcamp:
             raise InterviewNotFoundError("Bootcamp introuvable.")
+        if writable:
+            workspace, _, _ = self._workspace(bootcamp.formation, bootcamp.candidature_campaign_id, writable=True)
+            if str(workspace.id) != bootcamp.interview_campaign_id:
+                raise InterviewConflictError("Le Bootcamp et ses entretiens ne correspondent plus à la même campagne.")
         return bootcamp
 
     @staticmethod
@@ -272,7 +275,7 @@ class BootcampService:
         }
 
     def create(self, formation, data, campaign_id=None):
-        workspace, training, source = self._workspace(formation, campaign_id)
+        workspace, training, source = self._workspace(formation, campaign_id, writable=True)
         if (workspace.preselection or {}).get("status") != "validated":
             raise InterviewValidationError("Validez d’abord la présélection des entretiens de ce référentiel.")
         fields = self._fields(data, training["code"])
@@ -281,7 +284,7 @@ class BootcampService:
         return {"id": str(bootcamp.id)}
 
     def update(self, bootcamp_id, data):
-        bootcamp = self._bootcamp(bootcamp_id)
+        bootcamp = self._bootcamp(bootcamp_id, writable=True)
         self._check_revision(bootcamp, data.get("revision") if isinstance(data, dict) else None)
         fields = self._fields(data, bootcamp.formation)
         if bootcamp.status != "draft":
@@ -293,7 +296,7 @@ class BootcampService:
         return {"id": bootcamp_id}
 
     def delete(self, bootcamp_id):
-        bootcamp = self._bootcamp(bootcamp_id)
+        bootcamp = self._bootcamp(bootcamp_id, writable=True)
         if bootcamp.status != "draft":
             raise InterviewConflictError("Un Bootcamp lancé ne peut plus être supprimé.")
         with self._lock_placements([bootcamp]):
@@ -303,7 +306,7 @@ class BootcampService:
 
     def set_participants(self, bootcamp_id, data):
         """Replace the participant list of a draft Bootcamp with pre-selected candidates of its campaign."""
-        bootcamp = self._bootcamp(bootcamp_id)
+        bootcamp = self._bootcamp(bootcamp_id, writable=True)
         if not isinstance(data, dict):
             raise InterviewValidationError("Participants invalides.")
         self._check_revision(bootcamp, data.get("revision"))
@@ -333,7 +336,7 @@ class BootcampService:
         return {"participants": len(wanted)}
 
     def save_placements(self, formation, data, campaign_id=None):
-        workspace, training, source = self._workspace(formation, campaign_id)
+        workspace, training, source = self._workspace(formation, campaign_id, writable=True)
         changes = data.get("changes") if isinstance(data, dict) else None
         revisions = data.get("revisions") if isinstance(data, dict) else None
         if not isinstance(changes, list) or not 1 <= len(changes) <= 5000 or not isinstance(revisions, dict):
@@ -414,7 +417,7 @@ class BootcampService:
 
     def launch(self, bootcamp_id, data, admin):
         """Check the Bootcamp is complete, mark it launched and queue the participants' invitations."""
-        bootcamp = self._bootcamp(bootcamp_id)
+        bootcamp = self._bootcamp(bootcamp_id, writable=True)
         if not isinstance(data, dict) or data.get("confirmed") is not True:
             raise InterviewValidationError("Confirmez le lancement du Bootcamp.")
         self._check_revision(bootcamp, data.get("revision"))
@@ -441,14 +444,14 @@ class BootcampService:
         return outbox.enqueue(bootcamp_id)
 
     def retry_invitations(self, bootcamp_id):
-        bootcamp = self._bootcamp(bootcamp_id)
+        bootcamp = self._bootcamp(bootcamp_id, writable=True)
         outbox = BootcampInvitationOutbox()
         jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key=str(bootcamp.id))
         outbox.requeue(jobs)
         return outbox.summarize(jobs)
 
     def reopen_results(self, bootcamp_id, data):
-        bootcamp = self._bootcamp(bootcamp_id)
+        bootcamp = self._bootcamp(bootcamp_id, writable=True)
         self._check_revision(bootcamp, data.get("revision") if isinstance(data, dict) else None)
         if bootcamp.status != "submitted":
             raise InterviewConflictError("Les résultats de ce Bootcamp ne sont pas soumis.")
