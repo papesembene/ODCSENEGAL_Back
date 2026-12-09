@@ -212,11 +212,14 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             ("ambiguous", "data", None, self.now),
             ("outside", "data", None, start - timedelta(days=1)),
             ("wrong-training", "hackeuses", str(source.id), start),
+            ("other-site", "data", str(source.id), start),
+            ("unknown-site", "data", str(source.id), start),
         ):
             Candidature(
                 first_name=name, last_name="Diop", email=f"{name}@example.com", phone="+221771234567",
                 date_of_birth=datetime(2000, 10, 19).date(), place_of_birth="Dakar", gender="male",
-                cni_or_passport_number=name, nationality="Sénégal", region_of_residence="Dakar",
+                cni_or_passport_number=name, nationality="Sénégal", region_of_residence="Thiès" if name == "linked" else "Dakar",
+                training_site={"other-site": "thies", "unknown-site": ""}.get(name, "dakar"),
                 computer_skills=True, available_for_10_months=True, desired_training=formation,
                 accept_conditions=True, candidature_campaign_id=campaign_id, created_at=created_at,
             ).save()

@@ -52,7 +52,7 @@ class BootcampServiceTest(unittest.TestCase):
              "date_of_birth": datetime(2000, 1, 1), "place_of_birth": "Dakar", "gender": "F",
              "nationality": "Sénégalaise", "region_of_residence": "Dakar", "computer_skills": True,
              "available_for_10_months": True, "accept_conditions": True, "desired_training": "dev-data",
-             "candidature_campaign_id": str(self.source.id)}
+             "candidature_campaign_id": str(self.source.id), "training_site": "dakar"}
             for index, candidate in enumerate(self.ids)
         ])
         self.workspace = InterviewCampaign(
@@ -77,6 +77,23 @@ class BootcampServiceTest(unittest.TestCase):
 
     def _validate_preselection(self):
         InterviewCampaign.objects(id=self.workspace.id).update_one(set__preselection__status="validated")
+
+    def test_other_sites_are_excluded_even_if_preselected_or_already_placed(self):
+        self._validate_preselection()
+        bootcamp = self._create()
+        self.service.set_participants(bootcamp, {"candidate_ids": self.ids[:2], "revision": 0})
+        Candidature.objects(id=self.ids[0]).update_one(set__region_of_residence="Thiès")
+        Candidature.objects(id=self.ids[1]).update_one(set__training_site="thies")
+        Candidature.objects(id=self.ids[2]).update_one(unset__training_site=1)
+        detail = self.service.detail("dev-data")
+        self.assertEqual([self.ids[0]], [row["candidate_id"] for row in detail["candidates"]])
+        self.assertEqual(1, detail["bootcamps"][0]["participants_count"])
+        with self.assertRaises(InterviewValidationError):
+            self.service.set_participants(bootcamp, {"candidate_ids": [self.ids[1]], "revision": 1})
+        self.service.set_participants(bootcamp, {"candidate_ids": [self.ids[0]], "revision": 1})
+        self.assertEqual(2, BootcampParticipant.objects(bootcamp_id=bootcamp).count())
+        job = Mock(batch_key=bootcamp, candidate_id=self.ids[1])
+        self.assertIsNone(BootcampInvitationOutbox.prepare(job, datetime.utcnow()))
 
     def test_bootcamps_need_a_validated_preselection_and_valid_fields(self):
         with self.assertRaisesRegex(InterviewValidationError, "présélection"):

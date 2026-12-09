@@ -190,7 +190,7 @@ class InterviewHistoryPreservationTest(unittest.TestCase):
         old_candidate = SimpleNamespace(id=self.candidates[0], date_of_birth=datetime(1970, 1, 1), status="rejected")
         with patch("app.services.interviews.referential_service.Candidature") as candidates, patch(
             "app.services.interviews.referential_service.candidate_filter", return_value={},
-        ), patch("app.services.interviews.referential_service.InterviewEvaluationService._is_direct_candidate_eligible") as eligibility:
+        ), patch("app.services.interviews.referential_service.eligible_candidates") as eligibility:
             candidates.objects.return_value = ReadQuery([old_candidate])
             result = ReferentialInterviews._eligible({"code": "dev-data", "level": "Agé de 18 à 30 ans"}, historical_ids=self.candidates)
             self.assertEqual([old_candidate], result)

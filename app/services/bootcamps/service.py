@@ -30,6 +30,7 @@ from app.services.interviews.exceptions import (
 from app.services.interviews.member_roles import has_role, role_query
 from app.services.interviews.ranking_service import InterviewRankingService, _actor
 from app.services.interviews.referential_service import ReferentialInterviews
+from app.services.interviews.candidate_scope import eligible_candidates
 from app.services.trainings.catalog import find_training, get_catalog
 from app.services.candidatures.current_edition import current_edition_campaign_ids
 
@@ -248,7 +249,8 @@ class BootcampService:
         details = self._candidates(set(preselected) | {participant.candidate_id for participant in participants}, str(workspace.id))
         coaches = self._coaches(include_inactive=True)
         placed = {participant.candidate_id: participant for participant in participants}
-        jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key__in=[str(bootcamp.id) for bootcamp in bootcamps]) if bootcamps else None
+        jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key__in=[str(bootcamp.id) for bootcamp in bootcamps],
+                                candidate_id__in=list(eligible_ids)) if bootcamps else None
         return {
             "formation": training["code"], "title": training["title"], "workspace_id": str(workspace.id),
             "candidature_campaign": self.referentials._campaign_label(source, datetime.utcnow()),
@@ -332,7 +334,9 @@ class BootcampService:
         wanted = list(dict.fromkeys(wanted))
         if bootcamp.capacity and len(wanted) > bootcamp.capacity:
             raise InterviewValidationError(f"Ce Bootcamp accueille au maximum {bootcamp.capacity} participant(s).")
-        current = {item.candidate_id: item for item in BootcampParticipant.objects(bootcamp_id=bootcamp_id).only("candidate_id")}
+        current = {item.candidate_id: item for item in BootcampParticipant.objects(
+            bootcamp_id=bootcamp_id, candidate_id__in=list(allowed),
+        ).only("candidate_id")}
         elsewhere = BootcampParticipant.objects(
             candidature_campaign_id=bootcamp.candidature_campaign_id, formation=bootcamp.formation,
             candidate_id__in=[candidate for candidate in wanted if candidate not in current],
@@ -380,9 +384,10 @@ class BootcampService:
         with self._lock_placements(bootcamps.values()) as lock:
             workspace.reload()
             allowed = set(self._preselected(workspace))
-            if any(destination and candidate not in allowed for candidate, (_, destination) in placements.items()):
+            if placements.keys() - allowed:
                 raise InterviewValidationError("Seuls les candidats présélectionnés et toujours éligibles peuvent participer au Bootcamp.")
-            participants = BootcampParticipant.objects(candidature_campaign_id=str(source.id), formation=training["code"])
+            participants = BootcampParticipant.objects(candidature_campaign_id=str(source.id), formation=training["code"],
+                                                      candidate_id__in=list(allowed))
             current = {item.candidate_id: item for item in participants.filter(candidate_id__in=list(placements))}
             if any(origin != getattr(current.get(candidate), "bootcamp_id", None)
                    for candidate, (origin, _) in placements.items()):
@@ -597,9 +602,7 @@ class BootcampInvitationOutbox(EmailOutbox):
             return None
         training = find_training(bootcamp.formation)
         if (not training or bootcamp.candidature_campaign_id not in current_edition_campaign_ids()
-                or str(candidate.id) not in {str(item.id) for item in ReferentialInterviews._eligible(
-                    training, bootcamp.candidature_campaign_id,
-                )}):
+                or not eligible_candidates(training, bootcamp.candidature_campaign_id, [job.candidate_id])):
             return None
         titles = {training["code"]: training["title"] for training in get_catalog()}
         dates = f"du {bootcamp.start_date.strftime('%d/%m/%Y')} au {bootcamp.end_date.strftime('%d/%m/%Y')}"

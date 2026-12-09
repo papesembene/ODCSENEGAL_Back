@@ -1,5 +1,6 @@
 """Direct interview setup and dispatch for a referential."""
 
+from collections import Counter
 from datetime import datetime, timedelta
 from hashlib import sha256
 from html import escape
@@ -19,14 +20,13 @@ from app.models.interview import InterviewCampaign, InterviewEvaluation, Intervi
 from app.models.user import User
 from app.repositories.candidature_filters import candidate_filter
 from app.services.email_outbox import EmailOutbox
-from app.services.interviews.evaluation_service import InterviewEvaluationService
+from app.services.interviews.candidate_scope import eligible_candidates, workspace_candidate_ids
 from app.services.interviews.exceptions import InterviewConflictError, InterviewValidationError
 from app.services.interviews.member_roles import role_query
 from app.services.interviews.query_service import InterviewQueryService
 from app.services.interviews import assignments
 from app.services.interviews.scheduling import LEGACY_MINUTES, normalize_schedule, plan_times
-from app.services.candidatures.current_edition import current_edition_campaigns
-from app.services.trainings.age_rules import parse_age_rule
+from app.services.candidatures.current_edition import current_edition_campaign_ids, current_edition_campaigns
 from app.services.trainings.catalog import find_training, get_catalog, require_training
 from app.utils.admin_roles import FULL_ADMIN_TYPES
 
@@ -166,42 +166,15 @@ class ReferentialInterviews:
 
     @staticmethod
     def _eligible(training, campaign_id=None, *, historical_ids=None):
-        query = Candidature.objects(__raw__=candidate_filter({"desired_training": training["code"]}))
+        fields = ("first_name", "last_name", "email", "phone", "gender", "desired_training")
         if campaign_id:
-            source = CandidatureCampaign.objects(
-                id=campaign_id, status__in=["published", "archived"],
-            ).first()
-            if not source:
-                return []
-            historical = Q(
-                candidature_campaign_id=None,
-                created_at__gte=source.start_at,
-                created_at__lte=source.end_at,
-            )
-            overlaps = CandidatureCampaign.objects(
-                id__ne=source.id,
-                formation__in=["all", training["code"]],
-                status__in=["published", "archived"],
-                start_at__lte=source.end_at,
-                end_at__gte=source.start_at,
-            ).only("start_at", "end_at")
-            for overlap in overlaps:
-                historical &= (
-                    Q(created_at__lt=overlap.start_at) | Q(created_at__gt=overlap.end_at)
-                )
-            query = query.filter(Q(candidature_campaign_id=campaign_id) | historical)
-        elif historical_ids is not None:
-            query = query.filter(id__in=historical_ids)
-        else:
+            return eligible_candidates(training, campaign_id, fields=fields)
+        if historical_ids is None:
             return []
-        query = query.only(
-            "status", "date_of_birth", "created_at", "first_name", "last_name", "email", "phone", "gender", "desired_training",
-        ).order_by("created_at", "id")
-        if campaign_id is None and historical_ids is not None:
-            # Past assignments remain history even when a candidate is older or excluded today.
-            return list(query)
-        rule = parse_age_rule(training.get("level"))
-        return [candidate for candidate in query if InterviewEvaluationService._is_direct_candidate_eligible(candidate, rule)]
+        query = Candidature.objects(__raw__=candidate_filter({"desired_training": training["code"]}))
+        return list(query.filter(id__in=historical_ids).only(
+            "status", "date_of_birth", "created_at", *fields,
+        ).order_by("created_at", "id"))
 
     def overview_campaigns(self):
         """Only current-edition candidature campaigns that can drive active interviews."""
@@ -253,8 +226,12 @@ class ReferentialInterviews:
             historical_ids = list(assignments.assignment_map(str(workspace.id))) if workspace else []
             read_only = self._read_only(workspace, source, now=now, current=effective_current)
             candidate_campaign = str(source.id) if source else None
-            eligible = len(self._eligible(training, candidate_campaign, historical_ids=historical_ids))
+            eligible_ids = {str(item.id) for item in self._eligible(training, candidate_campaign, historical_ids=historical_ids)}
+            eligible = len(eligible_ids)
             evaluations = InterviewEvaluation.objects(campaign_id=str(workspace.id)) if workspace else None
+            if source and workspace:
+                historical_ids = eligible_ids.intersection(historical_ids)
+                evaluations = evaluations.filter(candidature_id__in=list(eligible_ids))
             completed = evaluations.filter(interview_progress_status="passe").count() if workspace else 0
             absent = evaluations.filter(interview_progress_status="absent").count() if workspace else 0
             candidates.append({
@@ -293,7 +270,8 @@ class ReferentialInterviews:
         previous = config["validators"]
         if selected and not config.get("links") and not any(item.get("teams_url") for item in previous.values()):
             raise InterviewValidationError("Importez d’abord les liens Teams.")
-        assigned_counts = assignments.counts(str(workspace.id))
+        assigned = assignments.assignment_map(str(workspace.id))
+        assigned_counts = Counter(assigned[cid] for cid in workspace_candidate_ids(workspace, assigned))
         if any(assigned_counts.get(user_id) and user_id not in selected for user_id in previous):
             raise InterviewConflictError("Un validateur qui a déjà des candidats ne peut pas être retiré.")
         released = [item["teams_url"] for user_id, item in previous.items() if user_id not in selected and item.get("teams_url")]
@@ -357,7 +335,9 @@ class ReferentialInterviews:
         capacity = data.get("per_validator")
         if type(capacity) is not int or not 1 <= capacity <= 5000:
             raise InterviewValidationError("Indiquez entre 1 et 5 000 candidats par validateur.")
-        assigned_counts = assignments.counts(str(workspace.id))
+        candidates = self._eligible(training, str(source.id))
+        already = assignments.assignment_map(str(workspace.id))
+        assigned_counts = Counter(already[str(candidate.id)] for candidate in candidates if str(candidate.id) in already)
         if any(assigned_counts.get(user_id, 0) > capacity for user_id in validators):
             raise InterviewValidationError("La limite est inférieure à un effectif déjà affecté.")
         schedule = normalize_schedule(data.get("schedule"))
@@ -370,8 +350,6 @@ class ReferentialInterviews:
         elif not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{16}", seed):
             raise InterviewValidationError("Aperçu de répartition invalide. Relancez la prévisualisation.")
 
-        candidates = self._eligible(training, str(source.id))
-        already = set(assignments.assignment_map(str(workspace.id)))
         pending = [str(candidate.id) for candidate in candidates if str(candidate.id) not in already]
         Random(seed).shuffle(pending)
         existing = {user_id: assigned_counts.get(user_id, 0) for user_id in validators}
@@ -475,7 +453,7 @@ class ReferentialInterviews:
         if data.get("revision") != config.get("revision"):
             raise InterviewConflictError("Le référentiel a changé. Actualisez avant de recommencer.")
         candidate_id = data.get("candidate_id")
-        if not isinstance(candidate_id, str) or candidate_id not in {str(item.id) for item in self._eligible(training, str(source.id))}:
+        if not isinstance(candidate_id, str) or not eligible_candidates(training, str(source.id), [candidate_id]):
             raise InterviewValidationError("Ce candidat n’est pas éligible dans cette campagne.")
         workspace_id = str(workspace.id)
         invited = EmailJob.objects(kind=INVITATION_KIND, batch_key=workspace_id, candidate_id=candidate_id,
@@ -544,11 +522,13 @@ class ReferentialInterviews:
         known_validators = self._validators(include_inactive=True) if validators.keys() - available.keys() else available
         workspace_key = str(workspace.id) if workspace else ""
         assigned_to = assignments.assignment_map(workspace_key)
-        assigned_counts = assignments.counts(workspace_key)
         candidate_campaign = str(source.id) if source else None
         candidates = self._eligible(training, candidate_campaign, historical_ids=list(assigned_to))
         eligible_count = len(candidates)
         eligible_ids = {str(candidate.id) for candidate in candidates}
+        if source:
+            assigned_to = {cid: user for cid, user in assigned_to.items() if cid in eligible_ids}
+        assigned_counts = Counter(assigned_to.values())
         search_term = search.casefold()
         if search_term:
             candidates = [candidate for candidate in candidates if search_term in
@@ -586,6 +566,8 @@ class ReferentialInterviews:
         )} if workspace and ids else {}
         legacy = assignments.legacy_entries(workspace) if workspace else {}
         jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key=workspace_id) if workspace else None
+        if workspace and source:
+            jobs = jobs.filter(candidate_id__in=list(eligible_ids))
         # A moved candidate has several invitations: the most recent one gives the current status.
         emails = {job.candidate_id: job.status for job in jobs.filter(candidate_id__in=ids, status__ne="cancelled").order_by("created_at").only(
             "candidate_id", "status",
@@ -666,13 +648,15 @@ class InterviewInvitationOutbox(EmailOutbox):
     def enqueue(self, workspace, title, *, retry=False):
         config = workspace.distribution
         workspace_id = str(workspace.id)
-        jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key=workspace_id)
+        evaluations = InterviewEvaluation.objects(campaign_id=workspace_id, validator_id__ne=None)
+        eligible = workspace_candidate_ids(workspace, evaluations.distinct("candidature_id"))
+        jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key=workspace_id, candidate_id__in=list(eligible))
         if retry:
             self.requeue(jobs)
             return self.summarize(jobs)
         now = self.now()
         existing = set(jobs.distinct("candidate_id"))
-        pending = [row for row in InterviewEvaluation.objects(campaign_id=workspace_id, validator_id__ne=None).only(
+        pending = [row for row in evaluations.filter(candidature_id__in=list(eligible)).only(
             "candidature_id", "validator_id", "scheduled_at", "scheduled_minutes",
         ).as_pymongo() if row["candidature_id"] not in existing and row.get("scheduled_at")]
         for offset in range(0, len(pending), 500):
@@ -716,11 +700,16 @@ class InterviewInvitationOutbox(EmailOutbox):
 
     @staticmethod
     def prepare(job, _now):
-        candidate = Candidature.objects(id=job.candidate_id, status__ne="rejected").only("first_name", "last_name", "email").first()
-        if not candidate or candidate.email != job.payload.get("email"):
+        workspace = InterviewCampaign.objects(id=job.batch_key).only("formation", "candidature_campaign_id").first()
+        if not workspace or workspace.candidature_campaign_id not in current_edition_campaign_ids():
             return None
+        candidates = eligible_candidates(find_training(workspace.formation), workspace.candidature_campaign_id,
+                                         [job.candidate_id], fields=("first_name", "last_name", "email"))
+        if not candidates or candidates[0].email != job.payload.get("email"):
+            return None
+        candidate = candidates[0]
         evaluation = InterviewEvaluation.objects(campaign_id=job.batch_key, candidature_id=job.candidate_id).only("scheduled_at").first()
-        if evaluation and evaluation.scheduled_at and evaluation.scheduled_at.isoformat(timespec="minutes") != job.payload["starts_at"]:
+        if not evaluation or not evaluation.scheduled_at or evaluation.scheduled_at.isoformat(timespec="minutes") != job.payload["starts_at"]:
             return None  # The candidate was moved since this invitation was queued: never send an outdated time.
         name = escape(f"{candidate.first_name} {candidate.last_name}")
         team = escape(_teams_url(job.payload["teams_url"]), quote=True)
@@ -750,9 +739,12 @@ class ValidatorScheduleOutbox(EmailOutbox):
     """Planning e-mail sent to each validator: Teams link and the list of candidates with their times."""
 
     @staticmethod
-    def _planning(workspace_id, user_id):
+    def _planning(workspace, user_id, eligible=None):
+        rows = assignments.validator_rows(str(workspace.id), user_id)
+        if eligible is None:
+            eligible = workspace_candidate_ids(workspace, [candidate_id for _, candidate_id, _ in rows])
         return [(at.isoformat(timespec="minutes") if at else "", candidate_id, minutes)
-                for at, candidate_id, minutes in assignments.validator_rows(workspace_id, user_id)]
+                for at, candidate_id, minutes in rows if candidate_id in eligible]
 
     def enqueue(self, workspace, title):
         config = workspace.distribution
@@ -760,9 +752,10 @@ class ValidatorScheduleOutbox(EmailOutbox):
         users = {str(user.id): user for user in User.objects(id__in=list(config["validators"]), is_active=True).only("email")}
         now = self.now()
         operations, unchanged = [], 0
+        eligible = workspace_candidate_ids(workspace, assignments.assignment_map(workspace_id))
         for user_id, item in config["validators"].items():
             user = users.get(user_id)
-            planning = self._planning(workspace_id, user_id)
+            planning = self._planning(workspace, user_id, eligible)
             if not user or not planning or not item.get("teams_url"):
                 continue
             signature = sha256(repr((item["teams_url"], [row[:2] for row in planning])).encode()).hexdigest()
@@ -783,9 +776,11 @@ class ValidatorScheduleOutbox(EmailOutbox):
     @staticmethod
     def prepare(job, _now):
         user = User.objects(id=job.candidate_id, is_active=True).only("first_name", "last_name", "email").first()
-        workspace = InterviewCampaign.objects(id=job.batch_key).only("distribution").first()
-        item = workspace.distribution["validators"].get(job.candidate_id) if workspace else None
-        planning = ValidatorScheduleOutbox._planning(job.batch_key, job.candidate_id) if item else []
+        workspace = InterviewCampaign.objects(id=job.batch_key).only("distribution", "formation", "candidature_campaign_id").first()
+        if not workspace or workspace.candidature_campaign_id not in current_edition_campaign_ids():
+            return None
+        item = workspace.distribution["validators"].get(job.candidate_id)
+        planning = ValidatorScheduleOutbox._planning(workspace, job.candidate_id) if item else []
         if not user or not item or user.email != job.payload.get("email") or not planning:
             return None
         names = {str(candidate.id): f"{candidate.first_name} {candidate.last_name}"

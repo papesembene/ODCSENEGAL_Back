@@ -3,11 +3,9 @@
 from datetime import datetime
 from math import ceil
 
-from mongoengine import Q
 from mongoengine.errors import NotUniqueError
 
 from app.models.candidature import Candidature
-from app.models.candidature_campaign import CandidatureCampaign
 from app.repositories.candidature_filters import candidate_filter
 from app.models.interview import (
     InterviewCampaign,
@@ -16,7 +14,8 @@ from app.models.interview import (
 )
 from app.models.test_result import TestResult
 from app.services.interviews.management_service import InterviewManagementService
-from app.services.trainings.age_rules import midnight, parse_age_rule, rule_bounds
+from app.services.interviews.candidate_scope import campaign_candidates, eligible_at_submission, scope_current_evaluations
+from app.services.trainings.age_rules import parse_age_rule
 from app.services.trainings.catalog import require_training
 from app.services.interviews.exceptions import (
     InterviewConflictError,
@@ -78,7 +77,7 @@ class InterviewEvaluationService:
             rule = parse_age_rule(require_training(formation).get("level"))
             eligible_candidates = [
                 candidate for candidate in candidates
-                if self._is_direct_candidate_eligible(candidate, rule)
+                if eligible_at_submission(candidate, rule)
             ]
         else:
             admitted_emails = self._admitted_emails(candidates)
@@ -129,9 +128,9 @@ class InterviewEvaluationService:
         return counts
 
     def update(self, evaluation_id, data, current_admin):
-        evaluation = InterviewEvaluation.objects(
+        evaluation = scope_current_evaluations(InterviewEvaluation.objects(
             id=evaluation_id
-        ).first()
+        )).first()
         if not evaluation:
             raise InterviewNotFoundError("Évaluation non trouvée")
         campaign = InterviewCampaign.objects(
@@ -280,44 +279,14 @@ class InterviewEvaluationService:
 
     @staticmethod
     def _planning_candidates(campaign):
-        query = Candidature.objects(
-            __raw__=candidate_filter({"desired_training": campaign.formation}),
-        ).order_by("created_at", "id")
         if campaign.candidature_campaign_id:
             source = InterviewManagementService.get_candidature_campaign(
                 campaign.candidature_campaign_id, campaign.formation,
             )
-            historical = Q(
-                candidature_campaign_id=None,
-                created_at__gte=source.start_at,
-                created_at__lte=source.end_at,
-            )
-            overlaps = CandidatureCampaign.objects(
-                id__ne=source.id,
-                formation__in=["all", campaign.formation],
-                status__in=["published", "archived"],
-                start_at__lte=source.end_at,
-                end_at__gte=source.start_at,
-            ).only("start_at", "end_at")
-            for overlap in overlaps:
-                historical &= (
-                    Q(created_at__lt=overlap.start_at) | Q(created_at__gt=overlap.end_at)
-                )
-            query = query.filter(Q(candidature_campaign_id=str(source.id)) | historical)
-        return list(query)
-
-    @staticmethod
-    def _is_direct_candidate_eligible(candidate, rule):
-        if candidate.status == "rejected" or not candidate.date_of_birth:
-            return False
-        submission_day = candidate.created_at.date()
-        if candidate.date_of_birth > submission_day:
-            return False
-        if rule is None:
-            return True
-        lower, upper = rule_bounds(rule, submission_day)
-        birth = midnight(candidate.date_of_birth)
-        return (lower is None or lower <= birth) and birth < upper
+            query = campaign_candidates(campaign.formation, source)
+        else:
+            query = Candidature.objects(__raw__=candidate_filter({"desired_training": campaign.formation}))
+        return list(query.order_by("created_at", "id"))
 
     @staticmethod
     def _slot_occupancy(slots, evaluations):

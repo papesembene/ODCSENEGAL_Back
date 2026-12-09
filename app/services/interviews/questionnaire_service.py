@@ -11,6 +11,7 @@ from app.models.candidature_campaign import CandidatureCampaign
 from app.models.interview import InterviewCampaign, InterviewEvaluation, InterviewSlot
 from app.models.user import User
 from app.services.interviews.access_policy import is_interview_member, slot_roles
+from app.services.interviews.candidate_scope import scope_current_evaluations
 from app.services.interviews.exceptions import (
     InterviewConflictError, InterviewForbiddenError, InterviewNotFoundError, InterviewValidationError,
 )
@@ -134,7 +135,7 @@ class InterviewQuestionnaireService:
         return self._bank_payload(questions, revision + 1, campaign)
 
     def _evaluation(self, evaluation_id, admin, *, write):
-        evaluation = InterviewEvaluation.objects(id=evaluation_id).first() if ObjectId.is_valid(evaluation_id) else None
+        evaluation = scope_current_evaluations(InterviewEvaluation.objects(id=evaluation_id)).first() if ObjectId.is_valid(evaluation_id) else None
         if not evaluation:
             raise InterviewNotFoundError("Évaluation introuvable.")
         campaign = self._campaign(evaluation.campaign_id)

@@ -20,6 +20,7 @@ from app.models.test import Test
 from app.models.test_violation import TestViolation
 from app.models.user import User
 from app.services.candidatures.current_edition import current_edition_campaign_ids
+from app.services.interviews.candidate_scope import scope_current_evaluations
 from app.services.interviews.access_policy import (
     is_interview_member, slot_access, utc_iso, visible_slots_condition,
 )
@@ -296,9 +297,9 @@ class InterviewQueryService:
     @staticmethod
     def serialize_campaign(campaign):
         payload = campaign.to_dict()
-        payload["evaluation_count"] = InterviewEvaluation.objects(
+        payload["evaluation_count"] = scope_current_evaluations(InterviewEvaluation.objects(
             campaign_id=str(campaign.id),
-        ).count()
+        )).count()
         source_id = campaign.candidature_campaign_id
         source = CandidatureCampaign.objects(id=source_id).only("status").first() if source_id and ObjectId.is_valid(source_id) else None
         # Same rule as the questionnaire service: validators only read evaluations of an archived campaign.
@@ -409,7 +410,7 @@ class InterviewQueryService:
         if raw_conditions:
             query = query.filter(__raw__={"$and": raw_conditions})
 
-        return query
+        return scope_current_evaluations(query)
 
     def serialize_evaluations(self, evaluations):
         evaluation_list = list(evaluations)
@@ -743,9 +744,9 @@ class InterviewQueryService:
             return {}
         return {
             item["_id"]: item["count"]
-            for item in InterviewEvaluation.objects(
+            for item in scope_current_evaluations(InterviewEvaluation.objects(
                 slot_id__in=slot_ids,
-            ).aggregate(
+            )).aggregate(
                 {"$match": {"slot_id": {"$nin": [None, ""]}}},
                 {"$group": {"_id": "$slot_id", "count": {"$sum": 1}}},
             )

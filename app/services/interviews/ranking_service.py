@@ -14,6 +14,7 @@ from mongoengine import Q
 from app.models.interview import InterviewCampaign, InterviewEvaluation
 from app.services.interviews.exceptions import InterviewConflictError, InterviewValidationError
 from app.services.interviews import assignments
+from app.services.interviews.candidate_scope import workspace_candidate_ids
 from app.services.interviews.referential_service import ReferentialInterviews
 from app.services.trainings.catalog import find_training
 
@@ -123,10 +124,17 @@ class InterviewRankingService:
             else:
                 row["preselection"] = "selected" if candidate in selected else "not_selected"
         stale = bool(selection.get("selected")) and selection.get("fingerprint") != [list(item) for item in self._fingerprint(rows)]
+        visible = {row["candidate_id"] for row in rows}
+        summary = {key: value for key, value in selection.items() if key != "fingerprint"}
+        if "selected" in summary:
+            summary["selected"] = [cid for cid in summary["selected"] if cid in visible]
+        if tie:
+            summary["tie"] = {**tie, "candidates": [cid for cid in tie["candidates"] if cid in visible],
+                              "selected": [cid for cid in tie["selected"] if cid in visible]}
         return {
             "formation": training["code"], "title": training["title"], "workspace_id": str(workspace.id),
             "rows": rows, "evaluated": len(rows), "pending": pending, "absent": absent,
-            "preselection": {key: value for key, value in selection.items() if key != "fingerprint"},
+            "preselection": summary,
             "stale": stale and not validated,
             "changed_since_validation": stale and validated,
             "late": [row["candidate_id"] for row in rows if row["preselection"] == "late"],
@@ -210,6 +218,8 @@ class InterviewRankingService:
         removed, added = data.get("remove"), data.get("add")
         if not tie or removed not in tie["selected"] or added not in tie["candidates"] or added in tie["selected"]:
             raise InterviewValidationError("Le remplacement doit se faire entre deux candidats ex æquo au seuil, l’un tiré, l’autre non.")
+        if workspace_candidate_ids(workspace, [removed, added]) != {removed, added}:
+            raise InterviewConflictError("Les candidats éligibles ont changé. Recalculez la présélection.")
         tie["selected"] = sorted([*(candidate for candidate in tie["selected"] if candidate != removed), added])
         selection["tie"] = tie
         selection["selected"] = [added if candidate == removed else candidate for candidate in selection["selected"]]
@@ -249,7 +259,9 @@ class InterviewRankingService:
 
         drafts = [str(item.id) for item in Bootcamp.objects(interview_campaign_id=str(workspace.id), status="draft").only("id")]
         if drafts:
-            BootcampParticipant.objects(bootcamp_id__in=drafts, candidate_id__nin=list(selected)).delete()
+            participants = BootcampParticipant.objects(bootcamp_id__in=drafts, candidate_id__nin=list(selected))
+            editable = workspace_candidate_ids(workspace, participants.distinct("candidate_id"))
+            participants.filter(candidate_id__in=list(editable)).delete()
 
     @staticmethod
     def is_validated(campaign_id):
