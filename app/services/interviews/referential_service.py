@@ -97,7 +97,7 @@ class ReferentialInterviews:
             if not source:
                 raise InterviewValidationError("Campagne de candidature indisponible pour ce référentiel.")
         else:
-            source = self._global_source(sources, now)
+            source = self._global_source(sources, now) or current
             current = source
 
         if campaign_id != LEGACY_CAMPAIGN:
@@ -235,9 +235,7 @@ class ReferentialInterviews:
             sources = self._sources(code, now, include_upcoming_published=published_default)
             current = self._published_source(sources, now)
             global_source = self._global_source(sources, now) if not chosen else None
-            source = chosen or global_source
-            if not source and not published_default:
-                source = current
+            source = chosen or global_source or current
             if chosen:
                 effective_current = source if source.formation == "all" else current
             else:
