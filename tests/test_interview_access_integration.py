@@ -119,10 +119,8 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             self.assertEqual(str(past.id), current["candidature_campaign"]["id"])
             self.assertEqual("", current["workspace_id"])
             self.assertFalse(current["read_only"])
-            history = self.get(f"{detail}?campaign_id={archived.id}").json["data"]
-            self.assertEqual(str(archived.id), history["candidature_campaign"]["id"])
-            self.assertTrue(history["read_only"])
-            self.assertEqual(1, history["assigned"])
+            history = self.get(f"{detail}?campaign_id={archived.id}")
+            self.assertEqual(400, history.status_code)
             blocked = self.client.post(f"/api/admin/interviews/{detail}", headers=self.headers, json={
                 "action": "prepare_questions", "campaign_id": str(archived.id),
             })
@@ -130,8 +128,8 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             archived.update(
                 set__status="published", set__start_at=now - timedelta(days=380), set__end_at=now - timedelta(days=370),
             )
-            previous_promotion = self.get(f"{detail}?campaign_id={archived.id}").json["data"]
-            self.assertTrue(previous_promotion["read_only"])
+            previous_promotion = self.get(f"{detail}?campaign_id={archived.id}")
+            self.assertEqual(400, previous_promotion.status_code)
             blocked = self.client.post(f"/api/admin/interviews/{detail}", headers=self.headers, json={
                 "action": "prepare_questions", "campaign_id": str(archived.id),
             })

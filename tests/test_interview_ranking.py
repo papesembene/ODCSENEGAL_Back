@@ -70,6 +70,7 @@ class InterviewRankingIntegrationTest(unittest.TestCase):
             Candidature._get_collection().insert_one({
                 "_id": ObjectId(candidate), "status": "pending", "desired_training": "dev-data",
                 "email": f"{name.lower()}@example.com",
+                "cni_or_passport_number": f"ID-{name.lower()}",
                 "date_of_birth": datetime(2000, 1, 1), "created_at": now - timedelta(days=2),
                 "candidature_campaign_id": str(self.source.id),
             })

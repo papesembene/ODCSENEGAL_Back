@@ -3,11 +3,9 @@
 from datetime import datetime
 from math import ceil
 
-from mongoengine import Q
 from mongoengine.errors import NotUniqueError
 
 from app.models.candidature import Candidature
-from app.models.candidature_campaign import CandidatureCampaign
 from app.repositories.candidature_filters import candidate_filter
 from app.models.interview import (
     InterviewCampaign,
@@ -287,23 +285,9 @@ class InterviewEvaluationService:
             source = InterviewManagementService.get_candidature_campaign(
                 campaign.candidature_campaign_id, campaign.formation,
             )
-            historical = Q(
-                candidature_campaign_id=None,
-                created_at__gte=source.start_at,
-                created_at__lte=source.end_at,
-            )
-            overlaps = CandidatureCampaign.objects(
-                id__ne=source.id,
-                formation__in=["all", campaign.formation],
-                status__in=["published", "archived"],
-                start_at__lte=source.end_at,
-                end_at__gte=source.start_at,
-            ).only("start_at", "end_at")
-            for overlap in overlaps:
-                historical &= (
-                    Q(created_at__lt=overlap.start_at) | Q(created_at__gt=overlap.end_at)
-                )
-            query = query.filter(Q(candidature_campaign_id=str(source.id)) | historical)
+            # Interview planning follows only candidates explicitly linked to
+            # this edition. Unlinked legacy records remain stored as history.
+            query = query.filter(candidature_campaign_id=str(source.id))
         return list(query)
 
     @staticmethod
