@@ -5,6 +5,7 @@ from math import ceil
 
 from app.models.candidature import Candidature
 from app.repositories.candidature_filters import candidate_filter
+from app.services.candidatures.current_edition import current_edition_campaign_ids
 from app.services.trainings.catalog import find_training, get_catalog
 
 
@@ -52,10 +53,24 @@ class CandidatureReadRepository:
     def collection():
         return Candidature._get_collection()
 
+    @staticmethod
+    def _edition_scope(filters):
+        values = dict(filters)
+        edition_ids = current_edition_campaign_ids()
+        campaign = values.get("campaign")
+        if campaign in (None, "", "all", "edition"):
+            values["campaign"] = "edition"
+        elif campaign not in edition_ids:
+            # Legacy and unlinked applications stay stored, but are outside the active workflow.
+            values["campaign"] = "edition"
+            edition_ids = []
+        return values, edition_ids
+
     def page(self, filters):
         requested = bounded_integer(filters.get("page"), 1, 10000000)
         per_page = bounded_integer(filters.get("per_page"), 20, 100)
-        query = candidate_filter(filters)
+        filters, edition_ids = self._edition_scope(filters)
+        query = candidate_filter(filters, edition_campaign_ids=edition_ids)
         collection = self.collection()
         total = collection.count_documents(query, maxTimeMS=15000)
         pages = max(1, ceil(total / per_page))
@@ -70,7 +85,7 @@ class CandidatureReadRepository:
     def dashboard(self, days=7, campaign=None):
         days = bounded_integer(days, 7, 90)
         # Same campaign filter as the candidate list, so totals and charts describe the same candidates.
-        scope = candidate_filter({"campaign": campaign})
+        scope = candidate_filter({"campaign": "edition"}, edition_campaign_ids=current_edition_campaign_ids())
         today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         start = today - timedelta(days=days - 1)
         counts = count_expression()
@@ -104,7 +119,10 @@ class CandidatureReadRepository:
         }
 
     def export_rows(self, filters):
-        cursor = self.collection().find(candidate_filter(filters)).sort(
+        filters, edition_ids = self._edition_scope(filters)
+        cursor = self.collection().find(candidate_filter(
+            filters, edition_campaign_ids=edition_ids,
+        )).sort(
             [("created_at", -1), ("_id", -1)],
         ).batch_size(500).max_time_ms(60000)
         try:

@@ -1,7 +1,7 @@
 """Candidate reads use synthetic records in a disposable local database only."""
 
 import csv
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import StringIO
 import os
 from types import SimpleNamespace
@@ -15,6 +15,7 @@ from mongoengine import connect, disconnect
 from pymongo.monitoring import CommandListener
 
 from app.models.candidature import Candidature
+from app.models.candidature_campaign import CandidatureCampaign
 from app.repositories.candidature_read_repository import CandidatureReadRepository
 from app.routes.candidature_routes import candidature_bp
 from app.services.candidatures.export_service import export_candidates
@@ -57,13 +58,20 @@ class CandidatureQueriesIntegrationTest(unittest.TestCase):
 
     def setUp(self):
         Candidature.drop_collection()
+        CandidatureCampaign.drop_collection()
         Candidature.ensure_indexes()
         now = datetime.now(timezone.utc).replace(hour=12, minute=0, second=0, microsecond=0)
+        self.campaign = CandidatureCampaign(
+            title="Promotion de test", promotion="Promotion 2027", formation="all", status="published",
+            start_at=now.replace(tzinfo=None) - timedelta(days=1),
+            end_at=now.replace(tzinfo=None) + timedelta(days=1),
+        ).save()
         self.rows = [{"_id": ObjectId(f"{index + 1:024x}"), "first_name": f"Candidat {index}", "last_name": "Ba",
                       "email": f"candidate{index}@example.org", "phone": f"+22178{index:07d}",
                       "gender": "Homme" if index % 2 else "FEMALE", "nationality": "Senegalaise",
                       "desired_training": "dev-web-mobile" if index % 2 else "Data", "status": "accepted" if index % 3 else "rejected",
-                      "created_at": now, "cni_or_passport_number": f"PRIVATE-{index}"}
+                      "created_at": now, "cni_or_passport_number": f"PRIVATE-{index}",
+                      "candidature_campaign_id": str(self.campaign.id)}
                      for index in range(235)]
         self.rows[-1].update(first_name="\u00c9milie", last_name="Diop", nationality="S\u00e9n\u00e9galaise",
                              phone="+221 77 123-45-67", desired_training="Dev Web", gender=" f\u00e9minin ")

@@ -13,7 +13,7 @@ GENDERS = {
 }
 
 
-def candidate_filter(filters):
+def candidate_filter(filters, *, edition_campaign_ids=None):
     clauses = []
     eligibility = age_eligibility_filter(filters.get("eligibility"))
     if eligibility:
@@ -40,7 +40,10 @@ def candidate_filter(filters):
         else:
             raise ValueError("Statut de candidature invalide")
     campaign = filters.get("campaign")
-    if campaign and campaign != "all":
+    if campaign == "edition":
+        campaign_ids = list(edition_campaign_ids or [])
+        clauses.append({"candidature_campaign_id": {"$in": campaign_ids or ["__no_current_edition__"]}})
+    elif campaign and campaign != "all":
         if campaign == "none":
             # Applications received before campaigns were recorded on each candidature.
             clauses.append({"$or": [{"candidature_campaign_id": {"$exists": False}}, {"candidature_campaign_id": {"$in": [None, ""]}}]})

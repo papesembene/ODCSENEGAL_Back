@@ -25,6 +25,7 @@ from app.services.interviews.member_roles import role_query
 from app.services.interviews.query_service import InterviewQueryService
 from app.services.interviews import assignments
 from app.services.interviews.scheduling import LEGACY_MINUTES, normalize_schedule, plan_times
+from app.services.candidatures.current_edition import current_edition_campaigns
 from app.services.trainings.age_rules import parse_age_rule
 from app.services.trainings.catalog import find_training, get_catalog, require_training
 
@@ -53,8 +54,12 @@ class ReferentialInterviews:
         started = Q(start_at__lte=now)
         if include_upcoming_published:
             started |= Q(status="published")
+        edition_ids = [item.id for item in current_edition_campaigns(now)]
+        if not edition_ids:
+            return []
         return list(CandidatureCampaign.objects(
-            started, formation__in=[code, "all"], status__in=["published", "archived"],
+            started, id__in=edition_ids, formation__in=[code, "all"],
+            status__in=["published", "archived"],
         ).order_by("-start_at", "-id"))
 
     @staticmethod
@@ -171,15 +176,16 @@ class ReferentialInterviews:
         return [candidate for candidate in query if InterviewEvaluationService._is_direct_candidate_eligible(candidate, rule)]
 
     def overview_campaigns(self):
-        """Candidature campaigns that can drive the interviews overview, most recent first."""
+        """Only current-edition candidature campaigns that can drive active interviews."""
         now = datetime.utcnow()
         titles = {training["code"]: training["title"] for training in get_catalog()}
+        edition_ids = [item.id for item in current_edition_campaigns(now)]
         return [{
             **self._campaign_label(source, now),
             "formation": source.formation,
             "scope": "Tous les référentiels" if source.formation == "all" else titles.get(source.formation, source.formation),
         } for source in CandidatureCampaign.objects(
-            status__in=["published", "archived"], start_at__lte=now,
+            id__in=edition_ids, status__in=["published", "archived"], start_at__lte=now,
         ).order_by("-start_at", "-id")]
 
     def overview(self, campaign_id=None, *, published_default=False):
@@ -189,9 +195,10 @@ class ReferentialInterviews:
         now = datetime.utcnow()
         chosen = None
         if campaign_id:
+            edition_ids = {str(item.id) for item in current_edition_campaigns(now)}
             chosen = CandidatureCampaign.objects(
                 id=campaign_id, status__in=["published", "archived"], start_at__lte=now,
-            ).first() if ObjectId.is_valid(campaign_id) else None
+            ).first() if ObjectId.is_valid(campaign_id) and campaign_id in edition_ids else None
             if not chosen:
                 raise InterviewValidationError("Campagne de candidature introuvable.")
         for training in get_catalog():

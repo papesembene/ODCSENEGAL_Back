@@ -21,6 +21,8 @@ from app.services.email_outbox import EmailDeferred, EmailOutbox
 from app.services.interviews.exceptions import InterviewConflictError, InterviewValidationError
 from app.services.interviews.ranking_service import _actor
 from app.services.interviews.referential_service import ReferentialInterviews
+from app.services.trainings.catalog import find_training
+from app.services.candidatures.current_edition import current_edition_campaign_ids
 
 
 RESULT_KIND = "final_result"
@@ -89,6 +91,8 @@ class FinalResultsService:
             raise InterviewValidationError("Aucun entretien organisé pour ce référentiel et cette campagne.")
         bootcamps = {str(item.id): item for item in Bootcamp.objects(formation=training["code"], candidature_campaign_id=str(source.id))}
         participants = list(BootcampParticipant.objects(bootcamp_id__in=list(bootcamps))) if bootcamps else []
+        eligible_ids = {str(item.id) for item in self.referentials._eligible(training, str(source.id))}
+        participants = [item for item in participants if item.candidate_id in eligible_ids]
         return workspace, training, source, bootcamps, participants
 
     @staticmethod
@@ -184,6 +188,8 @@ class FinalResultsService:
                 continue
             bootcamps = {str(bootcamp.id): bootcamp for bootcamp in Bootcamp.objects(formation=training["code"], candidature_campaign_id=str(source.id))}
             participants = list(BootcampParticipant.objects(bootcamp_id__in=list(bootcamps))) if bootcamps else []
+            eligible_ids = {str(candidate.id) for candidate in self.referentials._eligible(training, str(source.id))}
+            participants = [participant for participant in participants if participant.candidate_id in eligible_ids]
             if not participants:
                 continue
             ids = [participant.candidate_id for participant in participants]
@@ -345,8 +351,16 @@ class FinalResultOutbox(EmailOutbox):
         payload = job.payload or {}
         if not candidate or candidate.email != payload.get("email"):
             return None
-        workspace = InterviewCampaign.objects(id=job.batch_key).only("final_results").first() if ObjectId.is_valid(job.batch_key) else None
+        workspace = InterviewCampaign.objects(id=job.batch_key).only(
+            "final_results", "formation", "candidature_campaign_id",
+        ).first() if ObjectId.is_valid(job.batch_key) else None
         if not workspace:
+            return None
+        training = find_training(workspace.formation)
+        if (not training or workspace.candidature_campaign_id not in current_edition_campaign_ids()
+                or str(candidate.id) not in {str(item.id) for item in ReferentialInterviews._eligible(
+                    training, workspace.candidature_campaign_id,
+                )}):
             return None
         bootcamps = {str(item.id): item for item in Bootcamp.objects(interview_campaign_id=job.batch_key).only(
             "status", "submission_revision",

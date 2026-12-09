@@ -9,15 +9,13 @@ from datetime import datetime
 from random import Random
 import secrets
 
-from bson import ObjectId
-
 from mongoengine import Q
 
-from app.models.candidature import Candidature
 from app.models.interview import InterviewCampaign, InterviewEvaluation
 from app.services.interviews.exceptions import InterviewConflictError, InterviewValidationError
 from app.services.interviews import assignments
 from app.services.interviews.referential_service import ReferentialInterviews
+from app.services.trainings.catalog import find_training
 
 
 def _score(value):
@@ -59,12 +57,18 @@ class InterviewRankingService:
     def _rows(workspace):
         """Validated interviews sorted by global score, plus counts of the interviews still pending."""
         workspace_id = str(workspace.id)
+        training = find_training(workspace.formation)
+        campaign_id = workspace.candidature_campaign_id
+        eligible_ids = ({str(item.id) for item in ReferentialInterviews._eligible(training, campaign_id)}
+                        if training and campaign_id else None)
         assigned = assignments.assignment_map(workspace_id)
         names = ReferentialInterviews._validators(include_inactive=True)
         rows, pending, absent = [], 0, 0
         for evaluation in InterviewEvaluation.objects(campaign_id=workspace_id).only(
             "id", "candidature_id", "candidate_snapshot", "questionnaire", "updated_at",
         ):
+            if eligible_ids is not None and evaluation.candidature_id not in eligible_ids:
+                continue
             status = evaluation.questionnaire.get("status")
             scores = evaluation.questionnaire.get("scores") or {}
             if status == "absent":
@@ -84,9 +88,7 @@ class InterviewRankingService:
                 "comment": evaluation.questionnaire.get("comment") or "",
                 "validated_at": evaluation.questionnaire.get("finalized_at"),
             })
-        excluded = set(Candidature.objects(id__in=[row["candidate_id"] for row in rows], status="rejected").distinct("id")) if rows else set()
-        # Candidates excluded from the process keep their interview as history but are not ranked.
-        rows = [row for row in rows if ObjectId(row["candidate_id"]) not in excluded] if excluded else rows
+        # Ineligible or cross-campaign interviews remain stored, but are excluded from the active ranking.
         rows.sort(key=lambda row: (-_score(row["scores"]["global"]), (row["last_name"] or "").casefold(),
                                    (row["first_name"] or "").casefold(), row["candidate_id"]))
         rank = 0

@@ -19,6 +19,7 @@ from app.models.test_result import TestResult
 from app.models.test import Test
 from app.models.test_violation import TestViolation
 from app.models.user import User
+from app.services.candidatures.current_edition import current_edition_campaign_ids
 from app.services.interviews.access_policy import (
     is_interview_member, slot_access, utc_iso, visible_slots_condition,
 )
@@ -34,7 +35,13 @@ class InterviewQueryService:
         self.now = now or datetime.utcnow
 
     def bootstrap(self, formation=None, current_admin=None):
-        campaigns = list(self.list_campaign_documents(formation))
+        edition_ids = current_edition_campaign_ids(self.now())
+        campaigns = list(InterviewCampaign.objects(
+            candidature_campaign_id__in=edition_ids,
+        ).order_by("-created_at", "-id")) if edition_ids else []
+        if formation:
+            aliases = formation_aliases(formation)
+            campaigns = [item for item in campaigns if item.formation in aliases or item.formation in {value.lower() for value in aliases}]
         campaign_ids = [str(item.id) for item in campaigns]
         slots_query = InterviewSlot.objects.order_by("start_at")
         if formation or campaign_ids:
@@ -87,11 +94,12 @@ class InterviewQueryService:
         validator_slots = InterviewSlot.objects(
             assigned_validator_ids=admin_id,
         ).only("campaign_id")
+        current_ids = set(current_edition_campaign_ids(self.now()))
         validator_campaign_ids = sorted(
             {
                 slot.campaign_id
                 for slot in validator_slots
-                if slot.campaign_id
+                if slot.campaign_id in current_ids
             }
         )
         return {

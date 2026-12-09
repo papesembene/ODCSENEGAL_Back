@@ -8,6 +8,7 @@ from bson import ObjectId
 from mongoengine import connect, disconnect
 
 from app.models.candidature_campaign import CandidatureCampaign
+from app.models.candidature import Candidature
 from app.models.interview import InterviewCampaign, InterviewEvaluation
 from app.services.interviews.exceptions import InterviewConflictError, InterviewValidationError
 from app.services.interviews.questionnaire_service import InterviewQuestionnaireService
@@ -48,7 +49,7 @@ class InterviewRankingIntegrationTest(unittest.TestCase):
         cls.addClassCleanup(connection.drop_database, cls.db_name)
 
     def setUp(self):
-        for model in (CandidatureCampaign, InterviewCampaign, InterviewEvaluation):
+        for model in (Candidature, CandidatureCampaign, InterviewCampaign, InterviewEvaluation):
             model.drop_collection()
         now = datetime.utcnow()
         self.source = CandidatureCampaign(title="Promo", formation="all", status="published",
@@ -66,6 +67,11 @@ class InterviewRankingIntegrationTest(unittest.TestCase):
                                     ("Ly", None, "absent")):
             candidate = str(ObjectId())
             self.ids[name] = candidate
+            Candidature._get_collection().insert_one({
+                "_id": ObjectId(candidate), "status": "pending", "desired_training": "dev-data",
+                "date_of_birth": datetime(2000, 1, 1), "created_at": now - timedelta(days=2),
+                "candidature_campaign_id": str(self.source.id),
+            })
             InterviewEvaluation(
                 campaign_id=str(self.workspace.id), candidature_id=candidate,
                 candidate_snapshot={"first_name": "Awa", "last_name": name, "email": f"{name}@example.com"},
@@ -85,13 +91,10 @@ class InterviewRankingIntegrationTest(unittest.TestCase):
     def test_candidates_excluded_from_the_process_are_not_ranked(self):
         from app.models.candidature import Candidature
 
-        Candidature.drop_collection()
-        Candidature._get_collection().insert_one({"_id": ObjectId(self.ids["Ba"]), "status": "rejected", "cni_or_passport_number": "X",
-                                                  "email": "ba@example.com"})
+        Candidature.objects(id=self.ids["Ba"]).update_one(set__status="rejected")
         ranking = self.service.get("dev-data")
         self.assertNotIn(self.ids["Ba"], {row["candidate_id"] for row in ranking["rows"]})
         self.assertEqual([("Cisse", 1), ("Diop", 1), ("Fall", 1), ("Gaye", 4)], [(row["last_name"], row["rank"]) for row in ranking["rows"]])
-        Candidature.drop_collection()
 
     def test_tie_draw_is_persisted_replaceable_and_validated(self):
         ranking = self.service.preselect("dev-data", {"count": 2, "revision": 0}, self.admin)

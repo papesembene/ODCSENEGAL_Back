@@ -30,7 +30,8 @@ from app.services.interviews.exceptions import (
 from app.services.interviews.member_roles import has_role, role_query
 from app.services.interviews.ranking_service import InterviewRankingService, _actor
 from app.services.interviews.referential_service import ReferentialInterviews
-from app.services.trainings.catalog import get_catalog
+from app.services.trainings.catalog import find_training, get_catalog
+from app.services.candidatures.current_edition import current_edition_campaign_ids
 
 
 INVITATION_KIND = "bootcamp_invitation"
@@ -77,17 +78,24 @@ class BootcampService:
             raise InterviewValidationError("Aucun entretien organisé pour ce référentiel et cette campagne.")
         return workspace, training, source
 
-    @staticmethod
-    def _preselected(workspace):
+    def _eligible_ids(self, workspace):
+        if not workspace or not workspace.candidature_campaign_id:
+            return set()
+        training = find_training(workspace.formation)
+        if not training:
+            return set()
+        return {str(candidate.id) for candidate in self.referentials._eligible(
+            training, workspace.candidature_campaign_id,
+        )}
+
+    def _preselected(self, workspace):
         selection = workspace.preselection or {}
         if selection.get("status") != "validated":
             return []
         selected = selection.get("selected", [])
         if not selected:
             return []
-        eligible = {str(candidate_id) for candidate_id in Candidature.objects(
-            id__in=selected, status__ne="rejected",
-        ).distinct("id")}
+        eligible = self._eligible_ids(workspace)
         return [candidate_id for candidate_id in selected if candidate_id in eligible]
 
     @staticmethod
@@ -214,6 +222,8 @@ class BootcampService:
             preselected = self._preselected(workspace) if workspace else []
             bootcamps = list(Bootcamp.objects(formation=item["formation"], candidature_campaign_id=str(source.id))) if source else []
             participants = list(BootcampParticipant.objects(bootcamp_id__in=[str(bootcamp.id) for bootcamp in bootcamps])) if bootcamps else []
+            eligible_ids = self._eligible_ids(workspace) if workspace else set()
+            participants = [participant for participant in participants if participant.candidate_id in eligible_ids]
             decisions = {decision: sum(participant.decision == decision for participant in participants) for decision in FINAL_DECISIONS}
             rows.append({
                 "formation": item["formation"], "title": item["title"], "candidature_campaign": item.get("candidature_campaign"),
@@ -230,6 +240,8 @@ class BootcampService:
         preselected = self._preselected(workspace)
         bootcamps = list(Bootcamp.objects(formation=training["code"], candidature_campaign_id=str(source.id)).order_by("start_date", "created_at"))
         participants = list(BootcampParticipant.objects(candidature_campaign_id=str(source.id), formation=training["code"]))
+        eligible_ids = self._eligible_ids(workspace)
+        participants = [participant for participant in participants if participant.candidate_id in eligible_ids]
         by_bootcamp = {}
         for participant in participants:
             by_bootcamp.setdefault(participant.bootcamp_id, []).append(participant)
@@ -432,7 +444,9 @@ class BootcampService:
             problems.append("corrigez les dates")
         if bootcamp.start_date < date.today():
             problems.append("la date de début est passée")
-        count = BootcampParticipant.objects(bootcamp_id=bootcamp_id).count()
+        workspace, _, _ = self._workspace(bootcamp.formation, bootcamp.candidature_campaign_id, writable=True)
+        eligible_ids = self._eligible_ids(workspace)
+        count = BootcampParticipant.objects(bootcamp_id=bootcamp_id, candidate_id__in=list(eligible_ids)).count()
         if not count:
             problems.append("ajoutez des participants")
         if problems:
@@ -441,12 +455,14 @@ class BootcampService:
         if not outbox.transport.is_configured:
             raise InterviewValidationError("Le service d’envoi des e-mails n’est pas configuré.")
         self._bump(bootcamp, status="launched", launched_at=datetime.utcnow(), launched_by=_actor(admin))
-        return outbox.enqueue(bootcamp_id)
+        return outbox.enqueue(bootcamp_id, candidate_ids=eligible_ids)
 
     def retry_invitations(self, bootcamp_id):
         bootcamp = self._bootcamp(bootcamp_id, writable=True)
         outbox = BootcampInvitationOutbox()
-        jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key=str(bootcamp.id))
+        workspace, _, _ = self._workspace(bootcamp.formation, bootcamp.candidature_campaign_id)
+        eligible_ids = self._eligible_ids(workspace)
+        jobs = EmailJob.objects(kind=INVITATION_KIND, batch_key=str(bootcamp.id), candidate_id__in=list(eligible_ids))
         outbox.requeue(jobs)
         return outbox.summarize(jobs)
 
@@ -466,13 +482,27 @@ class BootcampService:
         bootcamp = self._bootcamp(bootcamp_id)
         if str(coach.id) not in bootcamp.coach_ids:
             raise InterviewForbiddenError("Ce Bootcamp n’est pas attribué à votre compte.")
+        self._workspace(bootcamp.formation, bootcamp.candidature_campaign_id)
         return bootcamp
 
     def coach_dashboard(self, coach):
         if not is_coach(coach):
             raise InterviewForbiddenError("Cet espace est réservé aux coachs.")
-        bootcamps = list(Bootcamp.objects(coach_ids=str(coach.id), status__ne="draft").order_by("-start_date"))
+        edition_ids = current_edition_campaign_ids()
+        bootcamps = list(Bootcamp.objects(
+            coach_ids=str(coach.id), status__ne="draft", candidature_campaign_id__in=edition_ids,
+        ).order_by("-start_date")) if edition_ids else []
         participants = list(BootcampParticipant.objects(bootcamp_id__in=[str(bootcamp.id) for bootcamp in bootcamps])) if bootcamps else []
+        eligible_by_bootcamp = {}
+        eligible_by_scope = {}
+        for bootcamp in bootcamps:
+            scope = (bootcamp.formation, bootcamp.candidature_campaign_id)
+            if scope not in eligible_by_scope:
+                workspace, _, _ = self._workspace(*scope)
+                eligible_by_scope[scope] = self._eligible_ids(workspace)
+            eligible_by_bootcamp[str(bootcamp.id)] = eligible_by_scope[scope]
+        participants = [participant for participant in participants
+                        if participant.candidate_id in eligible_by_bootcamp.get(participant.bootcamp_id, set())]
         by_bootcamp = {}
         for participant in participants:
             by_bootcamp.setdefault(participant.bootcamp_id, []).append(participant)
@@ -493,6 +523,9 @@ class BootcampService:
         if bootcamp.status == "draft":
             raise InterviewForbiddenError("Ce Bootcamp n’est pas encore lancé.")
         participants = list(BootcampParticipant.objects(bootcamp_id=bootcamp_id))
+        workspace, _, _ = self._workspace(bootcamp.formation, bootcamp.candidature_campaign_id)
+        eligible_ids = self._eligible_ids(workspace)
+        participants = [participant for participant in participants if participant.candidate_id in eligible_ids]
         details = self._candidates({participant.candidate_id for participant in participants}, bootcamp.interview_campaign_id)
         rows = sorted((self._participant_row(participant, details) for participant in participants),
                       key=lambda row: ((row.get("last_name") or "").casefold(), (row.get("first_name") or "").casefold()))
@@ -502,6 +535,9 @@ class BootcampService:
 
     def coach_decide(self, bootcamp_id, candidate_id, data, coach):
         bootcamp = self._coach_bootcamp(bootcamp_id, coach)
+        workspace, _, _ = self._workspace(bootcamp.formation, bootcamp.candidature_campaign_id)
+        if candidate_id not in self._eligible_ids(workspace):
+            raise InterviewNotFoundError("Ce candidat ne participe pas à un Bootcamp de l’édition en cours.")
         if bootcamp.status != "launched":
             raise InterviewConflictError("Les résultats ne peuvent être saisis que pendant un Bootcamp lancé et non soumis.")
         if not isinstance(data, dict):
@@ -523,7 +559,9 @@ class BootcampService:
             raise InterviewValidationError("Confirmez la soumission des résultats.")
         if bootcamp.status != "launched":
             raise InterviewConflictError("Les résultats de ce Bootcamp sont déjà soumis.")
-        pending = BootcampParticipant.objects(bootcamp_id=bootcamp_id, decision="pending").count()
+        workspace, _, _ = self._workspace(bootcamp.formation, bootcamp.candidature_campaign_id)
+        eligible_ids = self._eligible_ids(workspace)
+        pending = BootcampParticipant.objects(bootcamp_id=bootcamp_id, candidate_id__in=list(eligible_ids), decision="pending").count()
         if pending:
             raise InterviewValidationError(f"{pending} candidat(s) n’ont pas encore de décision.")
         if not Bootcamp.objects(id=bootcamp.id, status="launched", revision=bootcamp.revision).update_one(
@@ -535,10 +573,13 @@ class BootcampService:
 
 
 class BootcampInvitationOutbox(EmailOutbox):
-    def enqueue(self, bootcamp_id):
+    def enqueue(self, bootcamp_id, *, candidate_ids=None):
         now = self.now()
         operations = []
-        for participant in BootcampParticipant.objects(bootcamp_id=bootcamp_id).only("candidate_id"):
+        query = BootcampParticipant.objects(bootcamp_id=bootcamp_id)
+        if candidate_ids is not None:
+            query = query.filter(candidate_id__in=list(candidate_ids))
+        for participant in query.only("candidate_id"):
             key = sha256(f"bootcamp:{bootcamp_id}:{participant.candidate_id}".encode()).hexdigest()
             operations.append(UpdateOne({"dedup_key": key}, {"$setOnInsert": {
                 "dedup_key": key, "batch_key": bootcamp_id, "kind": INVITATION_KIND, "candidate_id": participant.candidate_id,
@@ -553,6 +594,12 @@ class BootcampInvitationOutbox(EmailOutbox):
         bootcamp = Bootcamp.objects(id=job.batch_key).first() if ObjectId.is_valid(job.batch_key) else None
         candidate = Candidature.objects(id=job.candidate_id, status__ne="rejected").only("first_name", "last_name", "email").first()
         if not bootcamp or not candidate or not BootcampParticipant.objects(bootcamp_id=job.batch_key, candidate_id=job.candidate_id).first():
+            return None
+        training = find_training(bootcamp.formation)
+        if (not training or bootcamp.candidature_campaign_id not in current_edition_campaign_ids()
+                or str(candidate.id) not in {str(item.id) for item in ReferentialInterviews._eligible(
+                    training, bootcamp.candidature_campaign_id,
+                )}):
             return None
         titles = {training["code"]: training["title"] for training in get_catalog()}
         dates = f"du {bootcamp.start_date.strftime('%d/%m/%Y')} au {bootcamp.end_date.strftime('%d/%m/%Y')}"
