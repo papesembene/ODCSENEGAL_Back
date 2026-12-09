@@ -161,7 +161,28 @@ class ReferentialInterviews:
     def _eligible(training, campaign_id=None, *, historical_ids=None):
         query = Candidature.objects(__raw__=candidate_filter({"desired_training": training["code"]}))
         if campaign_id:
-            query = query.filter(candidature_campaign_id=campaign_id)
+            source = CandidatureCampaign.objects(
+                id=campaign_id, status__in=["published", "archived"],
+            ).first()
+            if not source:
+                return []
+            historical = Q(
+                candidature_campaign_id=None,
+                created_at__gte=source.start_at,
+                created_at__lte=source.end_at,
+            )
+            overlaps = CandidatureCampaign.objects(
+                id__ne=source.id,
+                formation__in=["all", training["code"]],
+                status__in=["published", "archived"],
+                start_at__lte=source.end_at,
+                end_at__gte=source.start_at,
+            ).only("start_at", "end_at")
+            for overlap in overlaps:
+                historical &= (
+                    Q(created_at__lt=overlap.start_at) | Q(created_at__gt=overlap.end_at)
+                )
+            query = query.filter(Q(candidature_campaign_id=campaign_id) | historical)
         elif historical_ids is not None:
             query = query.filter(id__in=historical_ids)
         else:

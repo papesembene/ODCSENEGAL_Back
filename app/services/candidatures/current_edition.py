@@ -42,3 +42,12 @@ def current_edition_campaigns(now=None):
 def current_edition_campaign_ids(now=None):
     return [str(item.id) for item in current_edition_campaigns(now)]
 
+
+def current_edition_campaign_windows(now=None):
+    return [{
+        "campaign_id": str(item.id),
+        "start_at": item.start_at,
+        "end_at": item.end_at,
+        "formation": item.formation or "all",
+    } for item in current_edition_campaigns(now)]
+

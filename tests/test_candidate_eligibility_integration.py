@@ -71,10 +71,17 @@ class CandidateEligibilityIntegrationTest(unittest.TestCase):
         source = patch.object(CandidatureReadRepository, "collection", return_value=self.collection)
         source.start()
         self.addCleanup(source.stop)
-        edition = patch("app.repositories.candidature_read_repository.current_edition_campaign_ids",
-                        return_value=["current-edition"])
-        edition.start()
-        self.addCleanup(edition.stop)
+        edition_ids = patch("app.repositories.candidature_read_repository.current_edition_campaign_ids",
+                            return_value=["current-edition"])
+        edition_ids.start()
+        self.addCleanup(edition_ids.stop)
+        edition_windows = patch("app.repositories.candidature_read_repository.current_edition_campaign_windows",
+                                return_value=[{"campaign_id": "current-edition",
+                                               "start_at": datetime(2026, 11, 16, tzinfo=utc),
+                                               "end_at": datetime(2026, 11, 18, tzinfo=utc),
+                                               "formation": "all"}])
+        edition_windows.start()
+        self.addCleanup(edition_windows.stop)
         self.repository = CandidatureReadRepository()
 
     def test_filters_partition_legacy_values_before_count_pagination_and_csv_export(self):
