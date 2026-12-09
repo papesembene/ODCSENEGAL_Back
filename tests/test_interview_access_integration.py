@@ -140,8 +140,8 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             self.assertFalse(InterviewCampaign.objects(candidature_campaign_id=str(past.id)).first())
 
             past.update(set__status="archived")
-            future = self.get(detail).json["data"]["candidature_campaign"]
-            self.assertEqual((str(upcoming.id), "upcoming"), (future["id"], future["lifecycle_status"]))
+            self.assertIsNone(self.get(detail).json["data"])
+            self.assertNotIn(formation, [item["formation"] for item in self.get("overview").json["data"]])
             response = self.client.post(f"/api/admin/interviews/{detail}", headers=self.headers, json={
                 "action": "links", "revision": 0, "campaign_id": str(upcoming.id),
                 "links": ["https://teams.microsoft.com/l/meetup-join/test"],
@@ -432,9 +432,10 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             self.assertEqual((0, 0, ""), (fresh["eligible"], fresh["assigned"], fresh["workspace_id"]))
             self.assertEqual(200, action("links", revision=0, campaign_id=str(newer.id), links=[links[0]]).status_code)
             fresh = self.get("referentials/dev-data").json["data"]
-            previous = self.get(f"referentials/dev-data?campaign_id={source.id}").json["data"]
-            self.assertNotEqual(previous["workspace_id"], fresh["workspace_id"])
-            self.assertEqual((5, 4), (previous["eligible"], previous["assigned"]))
+            previous = self.get(f"referentials/dev-data?campaign_id={source.id}")
+            self.assertEqual(400, previous.status_code)
+            self.assertTrue(InterviewCampaign.objects(id=campaign.id).first())
+            self.assertEqual(4, InterviewEvaluation.objects(campaign_id=str(campaign.id)).count())
             newer.update(set__start_at=now - timedelta(days=2), set__end_at=now - timedelta(days=1))
             self.assertEqual(str(newer.id), self.get("referentials/dev-data").json["data"]["candidature_campaign"]["id"])
 
