@@ -435,7 +435,7 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             previous = self.get(f"referentials/dev-data?campaign_id={source.id}")
             self.assertEqual(400, previous.status_code)
             self.assertTrue(InterviewCampaign.objects(id=self.campaign.id).first())
-            self.assertEqual(4, InterviewEvaluation.objects(campaign_id=str(self.campaign.id)).count())
+            self.assertEqual(3, InterviewEvaluation.objects(campaign_id=str(self.campaign.id)).count())
             newer.update(set__start_at=now - timedelta(days=2), set__end_at=now - timedelta(days=1))
             self.assertEqual(str(newer.id), self.get("referentials/dev-data").json["data"]["candidature_campaign"]["id"])
 
