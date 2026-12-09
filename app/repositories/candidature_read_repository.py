@@ -56,6 +56,9 @@ class CandidatureReadRepository:
     @staticmethod
     def _edition_scope(filters):
         values = dict(filters)
+        # Reject malformed filters before resolving the edition, which reads
+        # the campaign collection. This also keeps invalid requests DB-free.
+        candidate_filter(values)
         edition_ids = current_edition_campaign_ids()
         campaign = values.get("campaign")
         if campaign in (None, "", "all", "edition"):

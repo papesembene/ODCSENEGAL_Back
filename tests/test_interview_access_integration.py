@@ -194,7 +194,7 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             "/api/admin/interviews/capabilities", headers=new_headers,
         ).status_code)
 
-    def test_direct_campaign_only_uses_linked_or_unambiguous_historical_candidatures(self):
+    def test_direct_campaign_only_uses_candidates_linked_to_the_current_edition(self):
         start = self.now - timedelta(days=2)
         source = CandidatureCampaign(
             title="Source", formation="data", status="published", start_at=start, end_at=self.now,
@@ -224,7 +224,7 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             ).save()
 
         candidates = self.evaluations._planning_candidates(self.campaign)
-        self.assertEqual(["historical", "linked"], [candidate.first_name for candidate in candidates])
+        self.assertEqual(["linked"], [candidate.first_name for candidate in candidates])
         source.update(set__formation="dev-data", set__status="published")
         overlap.update(set__status="draft")
         Candidature.objects(first_name__in=["historical", "ambiguous", "outside"]).update(

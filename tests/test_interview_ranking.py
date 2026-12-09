@@ -69,6 +69,7 @@ class InterviewRankingIntegrationTest(unittest.TestCase):
             self.ids[name] = candidate
             Candidature._get_collection().insert_one({
                 "_id": ObjectId(candidate), "status": "pending", "desired_training": "dev-data",
+                "email": f"{name.lower()}@example.com",
                 "date_of_birth": datetime(2000, 1, 1), "created_at": now - timedelta(days=2),
                 "candidature_campaign_id": str(self.source.id),
             })

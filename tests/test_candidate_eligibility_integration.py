@@ -54,11 +54,12 @@ class CandidateEligibilityIntegrationTest(unittest.TestCase):
             "_id": ObjectId(), "first_name": label, "last_name": "Synthetic",
             "email": f"{label}@example.org", "desired_training": "Dev Web", "gender": "female",
             "status": "pending", "created_at": datetime(2026, 11, 17, tzinfo=utc), "date_of_birth": birth,
+            "candidature_campaign_id": "current-edition",
         } for label, birth in births]
         self.rows.append({
             "_id": ObjectId(), "first_name": "missing", "last_name": "Synthetic",
             "email": "missing@example.org", "status": "pending",
-            "created_at": datetime(2026, 11, 17, tzinfo=utc),
+            "created_at": datetime(2026, 11, 17, tzinfo=utc), "candidature_campaign_id": "current-edition",
         })
         self.collection.insert_many(self.rows)
         clock = patch("app.utils.candidate_eligibility.utc_today", return_value=self.today)
@@ -70,6 +71,10 @@ class CandidateEligibilityIntegrationTest(unittest.TestCase):
         source = patch.object(CandidatureReadRepository, "collection", return_value=self.collection)
         source.start()
         self.addCleanup(source.stop)
+        edition = patch("app.repositories.candidature_read_repository.current_edition_campaign_ids",
+                        return_value=["current-edition"])
+        edition.start()
+        self.addCleanup(edition.stop)
         self.repository = CandidatureReadRepository()
 
     def test_filters_partition_legacy_values_before_count_pagination_and_csv_export(self):

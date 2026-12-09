@@ -22,10 +22,13 @@ def current_edition_campaigns(now=None):
     open_now = [item for item in published if item.start_at <= now <= item.end_at]
     upcoming = [item for item in published if item.start_at > now]
     closed = [item for item in published if item.end_at < now]
+    # A published next-edition campaign can be announced before the current
+    # cohort's interviews and bootcamps finish. Keep the most recently closed
+    # edition current until the next published campaign actually opens.
     anchor = (
         min(open_now, key=lambda item: (item.end_at, item.start_at)) if open_now else
-        min(upcoming, key=lambda item: item.start_at) if upcoming else
         max(closed, key=lambda item: (item.end_at, item.start_at)) if closed else
+        min(upcoming, key=lambda item: item.start_at) if upcoming else
         max(campaigns, key=lambda item: (item.start_at, item.created_at))
     )
 
