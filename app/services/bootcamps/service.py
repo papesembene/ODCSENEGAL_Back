@@ -216,7 +216,7 @@ class BootcampService:
 
     def overview(self, campaign_id=None):
         rows = []
-        for item in self.referentials.overview(campaign_id):
+        for item in self.referentials.overview(campaign_id, published_default=True):
             workspace, _, source = self.referentials._workspace(item["formation"], campaign_id=item["candidature_campaign"]["id"]) \
                 if item.get("candidature_campaign") else (None, None, None)
             preselected = self._preselected(workspace) if workspace else []

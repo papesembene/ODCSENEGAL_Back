@@ -179,7 +179,7 @@ class FinalResultsService:
     def all_results(self, campaign_id=None):
         """Every Bootcamp participant of every referential for a campaign, for the cross-referential list."""
         rows = []
-        for item in self.referentials.overview(campaign_id):
+        for item in self.referentials.overview(campaign_id, published_default=True):
             label = item.get("candidature_campaign")
             if not label:
                 continue

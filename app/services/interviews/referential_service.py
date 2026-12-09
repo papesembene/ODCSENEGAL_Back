@@ -69,6 +69,13 @@ class ReferentialInterviews:
         started = next((source for source in published if source.start_at <= now), None)
         return opened or started or min(published, key=lambda source: source.start_at, default=None)
 
+    @classmethod
+    def _global_source(cls, sources, now):
+        global_sources = [source for source in sources if getattr(source, "formation", None) == "all"]
+        return cls._published_source(global_sources, now) or next(
+            (source for source in global_sources if source.status == "archived"), None,
+        )
+
     def _workspace(self, formation, *, create=False, campaign_id=None, published_default=False, writable=False):
         # An empty identifier (page opened without ?campaign_id=) means the referential's default campaign.
         campaign_id = campaign_id or None
@@ -90,12 +97,11 @@ class ReferentialInterviews:
             if not source:
                 raise InterviewValidationError("Campagne de candidature indisponible pour ce référentiel.")
         else:
-            source = current
-            if not source and not (published_default or writable):
-                source = next(iter(sources), None)
+            source = self._global_source(sources, now)
+            current = source
 
         if campaign_id != LEGACY_CAMPAIGN:
-            workspace = self._find_workspace(code, source) if source or not published_default else None
+            workspace = self._find_workspace(code, source) if source else None
         if writable:
             if create and not source and campaign_id is None:
                 raise InterviewValidationError("Ouvrez d’abord une campagne de candidature pour ce référentiel.")
@@ -210,7 +216,7 @@ class ReferentialInterviews:
         ).order_by("-start_at", "-id")]
 
     def overview(self, campaign_id=None, *, published_default=False):
-        """One row per referential; by default each uses its current campaign, or the chosen campaign when given."""
+        """One row per referential; use the current global campaign by default when available."""
         workspaces = {item.referential_key: item for item in InterviewCampaign.objects(referential_key__ne=None)}
         candidates = []
         now = datetime.utcnow()
@@ -228,18 +234,25 @@ class ReferentialInterviews:
                 continue
             sources = self._sources(code, now, include_upcoming_published=published_default)
             current = self._published_source(sources, now)
-            source = chosen or current
+            global_source = self._global_source(sources, now) if not chosen else None
+            source = chosen or global_source
+            if not source and not published_default:
+                source = current
+            if chosen:
+                effective_current = source if source.formation == "all" else current
+            else:
+                effective_current = global_source or current
+            if not source and published_default:
+                continue
             if not source and not published_default:
                 source = next(iter(sources), None)
-            if published_default and not source:
-                continue
             legacy = workspaces.get(code)
             workspace = workspaces.get(f"{code}:{source.id}") if source else legacy
             if training["status"] == "archived" or (training["status"] != "published" and not workspace):
                 continue
             validators = workspace.distribution.get("validators", {}) if workspace else {}
             historical_ids = list(assignments.assignment_map(str(workspace.id))) if workspace else []
-            read_only = self._read_only(workspace, source, now=now, current=current)
+            read_only = self._read_only(workspace, source, now=now, current=effective_current)
             candidate_campaign = str(source.id) if source else None
             eligible = len(self._eligible(training, candidate_campaign, historical_ids=historical_ids))
             evaluations = InterviewEvaluation.objects(campaign_id=str(workspace.id)) if workspace else None
