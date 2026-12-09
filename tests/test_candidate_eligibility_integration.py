@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from bson import ObjectId
 from bson.datetime_ms import DatetimeMS
-from pymongo import MongoClient
+from mongoengine import connect, disconnect
 
 from app.repositories.candidature_read_repository import CandidatureReadRepository
 from app.services.candidatures.export_service import export_candidates
@@ -23,10 +23,11 @@ from tests.age_rule_fixtures import CATALOG
 class CandidateEligibilityIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.client = MongoClient("mongodb://127.0.0.1:27017", serverSelectionTimeoutMS=3000)
-        cls.addClassCleanup(cls.client.close)
-        cls.client.admin.command("ping")
         cls.db_name = "odc_candidate_eligibility_test_" + uuid4().hex
+        port = int(os.getenv("TEST_LOCAL_MONGO_PORT", "27017"))
+        cls.addClassCleanup(disconnect)
+        cls.client = connect(cls.db_name, host=f"mongodb://127.0.0.1:{port}", serverSelectionTimeoutMS=3000)
+        cls.client.admin.command("ping")
         cls.addClassCleanup(cls.client.drop_database, cls.db_name)
         cls.collection = cls.client[cls.db_name]["candidates"]
         cls.collection.create_index("date_of_birth")
