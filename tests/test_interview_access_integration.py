@@ -81,6 +81,38 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
     def get(self, path):
         return self.client.get("/api/admin/interviews/" + path, headers=self.headers)
 
+    def test_capabilities_return_only_assigned_interviews_of_the_current_edition(self):
+        source = CandidatureCampaign(
+            title="Current", promotion="Current", formation="all", status="published",
+            start_at=self.now - timedelta(hours=1), end_at=self.now + timedelta(hours=1),
+        ).save()
+        previous = CandidatureCampaign(
+            title="Previous", promotion="Previous", formation="all", status="archived",
+            start_at=self.now - timedelta(days=370), end_at=self.now - timedelta(days=350),
+        ).save()
+        self.addCleanup(source.delete)
+        self.addCleanup(previous.delete)
+        self.campaign.update(set__candidature_campaign_id=str(source.id))
+        old_workspace = InterviewCampaign(name="Previous interviews", formation="data",
+                                          candidature_campaign_id=str(previous.id)).save()
+        self.admin.profile_data["interview_role"] = "validator"
+        validator_id = str(self.admin.id)
+        self.slots["past"].update(set__campaign_id=str(old_workspace.id), set__assigned_validator_ids=[validator_id])
+        self.slots["future"].update(set__assigned_validator_ids=[str(ObjectId())])
+
+        # Membership in the old edition or a filter assignment in this edition is insufficient.
+        response = self.get("capabilities")
+        self.assertEqual(200, response.status_code, response.json)
+        self.assertEqual({"is_interview_member": True, "can_manage_questions": False,
+                          "validator_campaign_ids": []}, response.json["data"])
+
+        for slot_name in ("current", "future"):
+            self.slots[slot_name].update(set__assigned_validator_ids=[validator_id])
+        response = self.get("capabilities")
+        self.assertEqual(200, response.status_code, response.json)
+        self.assertEqual({"is_interview_member": True, "can_manage_questions": True,
+                          "validator_campaign_ids": [str(self.campaign.id)]}, response.json["data"])
+
     def test_interviews_default_to_published_campaign_even_after_registrations_close(self):
         now = datetime.utcnow()
         formation = "dev-web-mobile"

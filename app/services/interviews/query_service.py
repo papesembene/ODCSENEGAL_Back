@@ -92,18 +92,12 @@ class InterviewQueryService:
                 "validator_campaign_ids": [],
             }
 
-        admin_id = str(current_admin.id)
-        validator_slots = InterviewSlot.objects(
-            assigned_validator_ids=admin_id,
-        ).only("campaign_id")
-        current_ids = set(current_edition_campaign_ids(self.now()))
-        validator_campaign_ids = sorted(
-            {
-                slot.campaign_id
-                for slot in validator_slots
-                if slot.campaign_id in current_ids
-            }
-        )
+        edition_ids = current_edition_campaign_ids(self.now())
+        interview_ids = InterviewCampaign.objects(candidature_campaign_id__in=edition_ids).distinct("id")
+        validator_campaign_ids = sorted(InterviewSlot.objects(
+            assigned_validator_ids=str(current_admin.id),
+            campaign_id__in=[str(interview_id) for interview_id in interview_ids],
+        ).distinct("campaign_id"))
         return {
             "is_interview_member": True,
             "can_manage_questions": bool(validator_campaign_ids),
