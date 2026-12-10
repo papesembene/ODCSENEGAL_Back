@@ -52,6 +52,7 @@ class ApplicationSecurityTest(unittest.TestCase):
         for identity,admin_type,scope,active in (
             ('owner',None,None,True),('other',None,None,True),
             ('admin','super_admin',None,True),('jury','competences','interview_member',True),
+            ('competences-admin','competences',None,True),
             ('platform-admin','admin',None,True),
             ('startup','startups',None,True),('inactive','super_admin',None,False),
         ):
@@ -87,7 +88,9 @@ class ApplicationSecurityTest(unittest.TestCase):
                 self.assertIn(response.status_code,(401,403))
         self.requests.assert_not_called()
         self.assertEqual(self.client.get('/api/resources/all',headers=self.headers('admin')).status_code,200)
-        self.requests.assert_called_once_with()
+        self.assertEqual(self.client.get('/api/resources/all',headers=self.headers('competences-admin')).status_code,200)
+        self.assertEqual(2, self.requests.call_count)
+        self.requests.assert_called_with()
 
     def test_admin_profile_can_be_created_and_has_the_same_platform_access_as_super_admin(self):
         endpoint = "/api/admin/admin-profiles"
@@ -104,7 +107,7 @@ class ApplicationSecurityTest(unittest.TestCase):
             patch("app.routes.admin_routes.User", side_effect=make_user) as model,
         ):
             model.objects.return_value.first.return_value = None
-            for identity in ("admin", "platform-admin"):
+            for identity in ("admin", "platform-admin", "competences-admin"):
                 with self.subTest(identity=identity):
                     headers = self.headers(identity, admin_type="startups")
                     self.assertEqual(200, self.client.get("/api/resources/all", headers=headers).status_code)
@@ -120,6 +123,8 @@ class ApplicationSecurityTest(unittest.TestCase):
             for identity in ("jury", "startup", "owner"):
                 with self.subTest(identity=identity):
                     self.assertIn(self.client.get(endpoint, headers=self.headers(identity, admin_type="admin")).status_code, (401, 403))
+
+            self.assertEqual(403, self.client.get(endpoint, headers=self.headers("jury")).status_code)
 
     def test_invalid_expired_and_incomplete_tokens_fail_closed(self):
         responses=[self.client.get('/api/resources/all',headers={'Authorization':'Bearer invalid'})]
