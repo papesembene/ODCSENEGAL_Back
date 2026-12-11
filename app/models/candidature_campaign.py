@@ -12,6 +12,7 @@ class CandidatureCampaign(db.Document):
     start_at = db.DateTimeField(required=True)
     end_at = db.DateTimeField(required=True)
     status = db.StringField(choices=STATUSES, default="draft")
+    registrations_closed = db.BooleanField(default=False)
     description = db.StringField()
     created_by = db.StringField()
     updated_by = db.StringField()
@@ -33,6 +34,8 @@ class CandidatureCampaign(db.Document):
         now = now or datetime.utcnow()
         if self.status != "published":
             return "inactive"
+        if self.registrations_closed:
+            return "closed"
         if self.start_at > now:
             return "upcoming"
         if self.end_at < now:
@@ -49,6 +52,7 @@ class CandidatureCampaign(db.Document):
             "startAt": self.start_at.isoformat() if self.start_at else None,
             "endAt": self.end_at.isoformat() if self.end_at else None,
             "status": self.status,
+            "registrationsClosed": self.registrations_closed,
             "lifecycleStatus": lifecycle_status,
             "isOpen": lifecycle_status == "open",
             "description": self.description or "",

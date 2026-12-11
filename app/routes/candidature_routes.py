@@ -211,6 +211,18 @@ def update_candidature_campaign(campaign_id):
         return campaign_error_response(error)
 
 
+@candidature_bp.route("/candidature-campaigns/<campaign_id>/registrations", methods=["PATCH"])
+@admin_required({"competences", "super_admin"})
+def change_campaign_registrations(campaign_id):
+    try:
+        campaign = candidature_campaign_service.change_registrations(
+            campaign_id, request.get_json(silent=True), admin_email=getattr(g.current_admin, "email", ""),
+        )
+        return jsonify({"success": True, "data": campaign}), 200
+    except CandidatureCampaignServiceError as error:
+        return campaign_error_response(error)
+
+
 @candidature_bp.route(
     "/candidatures/<candidature_id>",
     methods=["GET"],
