@@ -50,6 +50,7 @@ class EmailOutbox:
         from app.services.result_notification_service import ResultNotificationService
         from app.services.candidature_notification_service import CandidatureNotificationService
         from app.services.interviews.referential_service import InterviewInvitationOutbox, ValidatorScheduleOutbox
+        from app.services.interviews.availability import InterviewPresenceAlerts
         from app.services.bootcamps.service import BootcampInvitationOutbox
         from app.services.bootcamps.results_service import FinalResultOutbox
 
@@ -73,6 +74,7 @@ class EmailOutbox:
             "candidature_notification": CandidatureNotificationService,
             "interview_invitation": InterviewInvitationOutbox,
             "interview_validator_schedule": ValidatorScheduleOutbox,
+            "interview_presence_alert": InterviewPresenceAlerts,
             "bootcamp_invitation": BootcampInvitationOutbox,
             "final_result": FinalResultOutbox,
         }

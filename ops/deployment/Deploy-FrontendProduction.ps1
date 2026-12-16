@@ -1,9 +1,12 @@
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([switch]$SkipCleanup)
+param(
+    [switch]$SkipCleanup,
+    [string]$SourceDirectory = 'C:\Orange Digital Center\odc-test\frontend'
+)
 
 $ErrorActionPreference = 'Stop'
-$source = 'C:\Orange Digital Center\odc-test\frontend'
+$source = (Resolve-Path -LiteralPath $SourceDirectory).ProviderPath
 $webConfig = 'C:\inetpub\wwwroot\web.config'
 $siteUrl = 'https://orangedigitalcenter.sn/'
 $runtime = 'C:\Orange Digital Center\ops\frontend-recovery'
@@ -88,7 +91,8 @@ try {
     if (-not $deploymentLocked) { throw 'Un autre deploiement frontend est deja en cours.' }
 
 # Commit source changes before copying a production release.
-$gitChanges = @(& git -c "safe.directory=$source" -C $source status --porcelain)
+$gitDirectory = $source.Replace('\', '/')
+$gitChanges = @(& git -c "safe.directory=$gitDirectory" -C $source status --porcelain)
 if ($LASTEXITCODE -ne 0) { throw 'Git ne peut pas lire le depot frontend.' }
 if ($gitChanges.Count -gt 0) { throw 'Le frontend contient des changements non commites. Enregistre-les avant le deploiement.' }
 $active = Get-PublishedFrontendNssmContext -WebConfig $webConfig
@@ -144,7 +148,7 @@ $candidateTouched = $false
 $iisChanged = $false
 $committed = $false
 try {
-    & robocopy $source $release /E /COPY:DAT /R:1 /W:1 /XD .git .next .next-browser-check node_modules .turbo ops-logs /XF .env.local .env.development.local .env.production.local next.config.mjs | Out-Null
+    & robocopy $source $release /E /COPY:DAT /R:1 /W:1 /XD .git .next .next-browser-check node_modules .turbo ops-logs /XF .git .env.local .env.development.local .env.production.local next.config.mjs | Out-Null
     if ($LASTEXITCODE -gt 7) { throw "Copie du frontend echouee (robocopy $LASTEXITCODE)." }
     Copy-Item -LiteralPath $productionEnv -Destination (Join-Path $release '.env.production.local')
     $nextConfig = Get-Content -LiteralPath (Join-Path $source 'next.config.mjs') -Raw

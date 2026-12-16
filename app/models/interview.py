@@ -140,6 +140,7 @@ class InterviewEvaluation(Document):
     validator_id = StringField()
     scheduled_at = DateTimeField()
     scheduled_minutes = IntField()
+    appointment_update = DictField(default=dict)
     interview_progress_status = StringField(
         default="a_planifier",
         choices=[
@@ -169,6 +170,8 @@ class InterviewEvaluation(Document):
         "indexes": [
             {"fields": ["campaign_id", "candidature_id"], "unique": True},
             {"fields": ["campaign_id", "validator_id"]},
+            {"fields": ["appointment_update.pending"],
+             "partialFilterExpression": {"appointment_update.pending": True}},
             {"fields": ["validator_id", "scheduled_at"]},
             "campaign_id",
             "slot_id",

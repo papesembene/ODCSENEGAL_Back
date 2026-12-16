@@ -28,7 +28,15 @@ class EmailWorkerShutdownTest(unittest.TestCase):
             def finish_job():
                 marker.touch()
                 return True
-            with patch.dict(os.environ,{'ODC_EMAIL_STOP_FILE':str(marker),'ODC_EMAIL_HEARTBEAT_FILE':str(Path(directory)/'heartbeat')}), patch.object(worker,'create_app',return_value=app), patch.object(worker,'EmailOutbox') as queue, patch.object(worker.signal,'signal'), patch.object(worker.time,'sleep'):
+            with (
+                patch.dict(os.environ, {'ODC_EMAIL_STOP_FILE': str(marker), 'ODC_EMAIL_HEARTBEAT_FILE': str(Path(directory) / 'heartbeat')}),
+                patch.object(worker, 'create_app', return_value=app),
+                patch.object(worker, 'EmailOutbox') as queue,
+                patch.object(worker.signal, 'signal'),
+                patch.object(worker.time, 'sleep'),
+                patch.object(worker, 'InterviewInvitationOutbox'),
+                patch.object(worker, 'InterviewPresenceAlerts'),
+            ):
                 queue.return_value.run_once.side_effect=finish_job
                 worker.main()
             queue.return_value.run_once.assert_called_once_with()

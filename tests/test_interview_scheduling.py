@@ -1,10 +1,14 @@
 import unittest
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from app.services.interviews import assignments
 from app.services.interviews.exceptions import InterviewValidationError
 from app.services.interviews.questionnaire import (
     config_weights, default_config, generate_questions, grade_answers, normalize_config, question_groups,
 )
+from app.services.interviews.referential_service import ReferentialInterviews
 from app.services.interviews.scheduling import normalize_schedule, plan_times
 
 
@@ -44,8 +48,18 @@ class InterviewSchedulingTest(unittest.TestCase):
         self.assertEqual(datetime(2035, 12, 7, 9, 5), times[0])
 
     def test_weekends_can_be_included(self):
-        times = plan_times(schedule(day_end="09:30", breaks=[], skip_weekends=False), [], 2, self.now)
-        self.assertEqual([datetime(2035, 12, 7, 9), datetime(2035, 12, 8, 9)], times)
+        for options in ({"skip_weekends": False}, {"skip_sunday": False}):
+            with self.subTest(options=options):
+                times = plan_times(schedule(day_end="09:30", breaks=[], **options), [], 3, self.now)
+                self.assertEqual(
+                    [datetime(2035, 12, 7, 9), datetime(2035, 12, 8, 9), datetime(2035, 12, 9, 9)], times,
+                )
+
+    def test_times_include_saturday_and_skip_sunday(self):
+        times = plan_times(schedule(day_end="09:30", breaks=[], skip_sunday=True), [], 3, self.now)
+        self.assertEqual(
+            [datetime(2035, 12, 7, 9), datetime(2035, 12, 8, 9), datetime(2035, 12, 10, 9)], times,
+        )
 
     def test_invalid_schedules_are_rejected(self):
         for changes in (
@@ -54,6 +68,48 @@ class InterviewSchedulingTest(unittest.TestCase):
         ):
             with self.subTest(changes=changes), self.assertRaises(InterviewValidationError):
                 schedule(**changes)
+
+
+class InterviewDispatchTest(unittest.TestCase):
+    def test_dispatch_assigns_all_remaining_candidates_to_the_chosen_validator(self):
+        validators = {f"v{index}": {"teams_url": f"https://teams.microsoft.com/l/{index}"} for index in range(1, 5)}
+        config = {"revision": 1, "validators": validators, "per_validator": 24}
+        workspace = SimpleNamespace(id="test-workspace", distribution=config)
+        source = SimpleNamespace(id="test-campaign")
+        candidates = [SimpleNamespace(id=str(index)) for index in range(100)]
+        existing = {str(index): f"v{index % 3 + 1}" for index in range(70)}
+        request = {"revision": 1, "validator_id": "v4", "per_validator": 30, "schedule": schedule(skip_sunday=True)}
+        service = ReferentialInterviews()
+
+        with (
+            patch.object(service, "_workspace", return_value=(workspace, {"code": "test"}, source)),
+            patch.object(service, "_validators", return_value=validators),
+            patch.object(service, "_eligible", return_value=candidates),
+            patch.object(service, "_busy", return_value=[]),
+            patch.object(service, "_save") as save,
+            patch.object(assignments, "assignment_map", return_value=existing),
+            patch.object(assignments, "assign") as assign,
+            patch("app.services.interviews.referential_service.Candidature") as candidate_model,
+        ):
+            candidate_model.objects.return_value.only.return_value = []
+            with self.assertRaisesRegex(InterviewValidationError, "validateur sélectionné"):
+                service.dispatch("test", {**request, "validator_id": "other", "preview": True})
+
+            preview = service.dispatch("test", {**request, "preview": True})
+            self.assertEqual([("v4", 30)], [(item["id"], item["new"]) for item in preview["validators"]])
+            self.assertEqual(0, preview["unassigned"])
+            save.assert_not_called()
+            assign.assert_not_called()
+
+            result = service.dispatch("test", {**request, "seed": preview["seed"]})
+            self.assertEqual(30, result["new_assignments"])
+            save.assert_called_once()
+            assign.assert_called_once()
+            _, validator_id, _, entries = assign.call_args.args
+            self.assertEqual("v4", validator_id)
+            self.assertEqual({candidate.id for candidate in candidates[70:]}, {candidate_id for candidate_id, _, _ in entries})
+            self.assertEqual(24, config["per_validator"])
+
 
 def bank(topics):
     rows = []

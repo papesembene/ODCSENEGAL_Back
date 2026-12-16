@@ -1,5 +1,9 @@
+from datetime import datetime
+
 from flask import Blueprint, Response, g, jsonify, request
 
+from app.services.interviews.appointments import appointment_state, planning_lock
+from app.services.interviews.availability import InterviewAvailabilityService
 from app.services.interviews.evaluation_service import (
     InterviewEvaluationService,
 )
@@ -10,7 +14,7 @@ from app.services.interviews.management_service import (
 from app.services.interviews.query_service import InterviewQueryService
 from app.services.interviews.questionnaire_service import InterviewQuestionnaireService
 from app.services.interviews.ranking_service import InterviewRankingService
-from app.services.interviews.referential_service import ReferentialInterviews
+from app.services.interviews.referential_service import ReferentialInterviews, _meeting_url
 from app.services.trainings.schema import TrainingCatalogError
 from app.utils.auth_decorators import admin_required
 
@@ -22,8 +26,10 @@ query_service = InterviewQueryService()
 evaluation_service = InterviewEvaluationService(query_service=query_service)
 questionnaire_service = InterviewQuestionnaireService()
 referential_service = ReferentialInterviews()
+availability_service = InterviewAvailabilityService(referential_service)
 ranking_service = InterviewRankingService(referential_service)
 ADMIN_TYPES = {"competences", "super_admin"}
+PLANNING_WRITES = {"settings", "links", "assign_links", "dispatch", "reassign", "set_link", "notify"}
 
 
 def _error_response(error):
@@ -83,12 +89,74 @@ def manage_referential_interviews(formation):
                           "notify": referential_service.notify}
             if not isinstance(action, str) or action not in operations:
                 raise InterviewValidationError("Action inconnue.")
-            data = operations[action](formation, payload)
+            preview = action == "dispatch" and payload.get("preview") is True
+            if action in PLANNING_WRITES and not preview:
+                payload["_planning_admin_id"] = str(g.current_admin.id)
+                with planning_lock():
+                    data = operations[action](formation, payload)
+            else:
+                data = operations[action](formation, payload)
         return jsonify({"success": True, "data": data}), 200
     except InterviewError as error:
         return _error_response(error)
     except TrainingCatalogError as error:
         return jsonify({"success": False, "error": str(error)}), error.status_code
+
+
+@interview_bp.route("/interviews/referentials/<formation>/availability", methods=["GET", "POST"])
+@admin_required(ADMIN_TYPES)
+def manage_referential_availability(formation):
+    try:
+        _require_planning_admin()
+        if request.method == "GET":
+            data = availability_service.get(formation, request.args.get("campaign_id"))
+        else:
+            payload = request.get_json(silent=True)
+            if not isinstance(payload, dict):
+                raise InterviewValidationError("Disponibilité invalide.")
+            if payload.get("operation") == "absence" and payload.get("preview") is True:
+                data = availability_service.update(formation, payload, g.current_admin)
+            else:
+                with planning_lock():
+                    data = availability_service.update(formation, payload, g.current_admin)
+        return jsonify({"success": True, "data": data})
+    except InterviewError as error:
+        return _error_response(error)
+    except TrainingCatalogError as error:
+        return jsonify({"success": False, "error": str(error)}), error.status_code
+
+
+@interview_bp.route("/interviews/my-availability", methods=["GET", "POST"])
+@admin_required(ADMIN_TYPES, allow_interview_members=True)
+def manage_own_availability():
+    try:
+        if request.method == "GET":
+            data = availability_service.member_workspaces(g.current_admin)
+        else:
+            payload = request.get_json(silent=True)
+            if not isinstance(payload, dict) or not isinstance(payload.get("formation"), str):
+                raise InterviewValidationError("Référentiel ou disponibilité invalide.")
+            with planning_lock():
+                data = availability_service.update(payload["formation"], payload, g.current_admin, self_service=True)
+        return jsonify({"success": True, "data": data})
+    except InterviewError as error:
+        return _error_response(error)
+    except TrainingCatalogError as error:
+        return jsonify({"success": False, "error": str(error)}), error.status_code
+
+
+@interview_public_bp.route("/appointment", methods=["POST"])
+def get_candidate_appointment():
+    payload = request.get_json(silent=True)
+    try:
+        token = payload.get("token") if isinstance(payload, dict) else None
+        data = appointment_state(token, datetime.utcnow(), validate_url=_meeting_url)
+        response = jsonify({"success": True, "data": data})
+    except InterviewError as error:
+        response = jsonify({"success": False, "error": str(error)})
+        response.status_code = error.status_code
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @interview_bp.route("/interviews/referentials/<formation>/ranking", methods=["GET", "POST"])

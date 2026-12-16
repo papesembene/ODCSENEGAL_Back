@@ -10,7 +10,7 @@ class EmailJob(Document):
     kind = StringField(default="test_invitation", choices=[
         "test_invitation", "test_result", "candidature_confirmation",
         "candidature_notification", "interview_invitation", "interview_validator_schedule",
-        "bootcamp_invitation", "final_result",
+        "bootcamp_invitation", "final_result", "interview_presence_alert",
     ])
     group_id = StringField(default="")
     candidate_id = StringField(required=True)

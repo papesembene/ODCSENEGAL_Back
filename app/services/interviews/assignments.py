@@ -5,6 +5,7 @@ New campaign workspaces store their assignments on the evaluations.
 """
 
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 from bson import ObjectId
 from pymongo import UpdateOne
@@ -170,7 +171,7 @@ def _ensure_slot(workspace, validator_id, item, entries, now):
     InterviewSlot._get_collection().update_one({"_id": ObjectId(item["slot_id"])}, update, upsert=True)
 
 
-def assign(workspace, validator_id, item, entries):
+def assign(workspace, validator_id, item, entries, *, reconvened=None):
     """Assign (candidate id, start, minutes) entries to a validator; existing evaluations are moved, others created."""
     if not entries:
         return
@@ -186,18 +187,42 @@ def assign(workspace, validator_id, item, entries):
             candidate = candidates.get(candidate_id)
             if not candidate:
                 continue
+            changes = {"validator_id": validator_id, "slot_id": item["slot_id"], "scheduled_at": at,
+                       "scheduled_minutes": minutes, "updated_at": now}
+            if reconvened and candidate_id in reconvened:
+                changes["appointment_update"] = {"id": uuid4().hex, "pending": True, "notify": True}
+                changes["interview_progress_status"] = "planifie"
+            initial = {
+                "candidate_snapshot": InterviewQueryService.build_candidate_snapshot(candidate),
+                "final_status": "en_attente", "is_complete": False, "is_locked": False,
+                "questionnaire": {}, "created_at": now,
+            }
+            if "interview_progress_status" not in changes:
+                initial["interview_progress_status"] = "planifie"
             operations.append(UpdateOne({"campaign_id": workspace_id, "candidature_id": candidate_id}, {
-                "$set": {"validator_id": validator_id, "slot_id": item["slot_id"], "scheduled_at": at,
-                         "scheduled_minutes": minutes, "updated_at": now},
-                "$setOnInsert": {
-                    "candidate_snapshot": InterviewQueryService.build_candidate_snapshot(candidate),
-                    "interview_progress_status": "planifie", "final_status": "en_attente", "is_complete": False,
-                    "is_locked": False, "questionnaire": {}, "created_at": now,
-                },
+                "$set": changes,
+                "$setOnInsert": initial,
             }, upsert=True))
         if operations:
             InterviewEvaluation._get_collection().bulk_write(operations, ordered=False)
 
+
+def replace_appointment(workspace, evaluation, validator_id, at, *, invited):
+    """Keep the evaluation and stage its new appointment or its postponement."""
+    now = datetime.utcnow()
+    changes = {"updated_at": now, "appointment_update": {"id": uuid4().hex, "pending": invited, "notify": invited}}
+    if validator_id:
+        item = workspace.distribution["validators"][validator_id]
+        _ensure_slot(workspace, validator_id, item, [(evaluation.candidature_id, at, evaluation.scheduled_minutes)], now)
+        changes.update(validator_id=validator_id, slot_id=item["slot_id"], scheduled_at=at,
+                       interview_progress_status="planifie")
+    else:
+        changes.update(validator_id=None, slot_id=None, scheduled_at=None, interview_progress_status="a_planifier")
+    InterviewEvaluation._get_collection().update_one(
+        {"_id": evaluation.id, "campaign_id": str(workspace.id), "validator_id": evaluation.validator_id,
+         "scheduled_at": evaluation.scheduled_at, "questionnaire.status": {"$exists": False}, "is_complete": {"$ne": True}},
+        {"$set": changes},
+    )
 
 def migrate_workspace(workspace):
     """Legacy conversion is disabled: historic interview records must not change."""
