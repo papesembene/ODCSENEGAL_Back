@@ -3,8 +3,9 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
 from hashlib import sha256
-from uuid import uuid4
+from itertools import chain
 
+from bson import BSON
 from pymongo import UpdateOne
 
 from app.models.email_job import EmailJob
@@ -14,6 +15,7 @@ from app.services.candidatures.current_edition import current_edition_campaign_i
 from app.services.email_outbox import EmailOutbox
 from app.services.interviews import assignments
 from app.services.interviews.appointments import PRESENCE_ALERT_MINUTES, PRESENCE_CONFIRM_MINUTES
+from app.services.interviews.availability_periods import make_window, new_period_windows, normalize_period, period_intervals
 from app.services.interviews.candidate_scope import workspace_candidate_ids
 from app.services.interviews.exceptions import InterviewConflictError, InterviewForbiddenError, InterviewValidationError
 from app.services.interviews.member_roles import has_role
@@ -113,6 +115,7 @@ class InterviewAvailabilityService:
             times[row.validator_id].append(row.scheduled_at)
         return {
             "revision": config["revision"],
+            "period": config.get("availability_period"),
             "validators": {validator_id: [status for status in (
                 window_status(window, times[validator_id], now) for window in item.get("availability", [])
             ) if availability_bounds(status)[1] > now or status.get("unavailable") and status["booked"]]
@@ -142,27 +145,51 @@ class InterviewAvailabilityService:
             raise InterviewConflictError("Le planning a changé. Actualisez avant de recommencer.")
         if self_service and not has_role(user, "validator"):
             raise InterviewForbiddenError("Seul un validateur peut gérer ses disponibilités.")
+        operation = data.get("operation")
+        now = self.now()
+        if operation == "set_period":
+            if self_service:
+                raise InterviewForbiddenError("La période commune est définie par l’équipe d’organisation.")
+            config["availability_period"] = normalize_period(data.get("period"), now)
+            self.referentials._save(workspace, revision, config)
+            return self._state(workspace)
+
         validator_id = str(user.id) if self_service else data.get("validator_id")
         item = config["validators"].get(validator_id) if isinstance(validator_id, str) else None
         if item is None:
             raise InterviewValidationError("Sélectionnez un validateur de ce référentiel.")
         active = self.referentials._validators(training["code"])
-        operation = data.get("operation")
-        if operation in ("add", "ready") and validator_id not in active:
+        add_windows = operation in ("add", "use_period", "add_period")
+        if (add_windows or operation == "ready") and validator_id not in active:
             raise InterviewValidationError("Le compte du validateur doit être actif.")
-        now = self.now()
         windows = item.get("availability", [])
         window = next((window for window in windows if window["id"] == data.get("window_id")), None)
-        if operation == "add":
-            start, end = _parse_window(data, now)
-            if any(not window.get("unavailable") and start < past_end and past_start < end
-                   for window in windows for past_start, past_end in [availability_bounds(window)]):
-                raise InterviewValidationError("Cette plage chevauche une disponibilité déjà enregistrée.")
-            new_window = {"id": uuid4().hex, "start": start.isoformat(timespec="minutes"), "end": end.isoformat(timespec="minutes")}
-            item["availability"] = sorted([*windows, new_window], key=lambda window: window["start"])
+        changes = {}
+        if add_windows:
+            if operation == "add":
+                start, end = _parse_window(data, now)
+                if any(not window.get("unavailable") and start < past_end and past_start < end
+                       for window in windows for past_start, past_end in [availability_bounds(window)]):
+                    raise InterviewValidationError("Cette plage chevauche une disponibilité déjà enregistrée.")
+                additions = [make_window(start, end)]
+            else:
+                period = config.get("availability_period") if operation == "use_period" else normalize_period(data.get("period"), now)
+                if not period:
+                    raise InterviewValidationError("Définissez d’abord la période commune des entretiens.")
+                intervals = period_intervals(period, now)
+                first = next(intervals, None)
+                if first is None:
+                    raise InterviewValidationError("Cette période ne contient plus de plages à venir.")
+                additions = list(new_period_windows(chain([first], intervals), windows, now))
+            changes["added"] = len(additions)
+            if not additions:
+                return {**self._state(workspace, validator_id if self_service else None), **changes}
+            item["availability"] = sorted([*windows, *additions], key=lambda window: window["start"])
             config["availability_enabled"] = True
             if not self_service:
                 config["planning_admin_id"] = str(user.id)
+            if operation != "add" and len(BSON.encode({**workspace.to_mongo(), "distribution": config})) > 16 * 1024 * 1024:
+                raise InterviewValidationError("Cette période contient trop de plages pour ce référentiel.")
         elif operation in ("remove", "ready", "absence") and window:
             start, end = availability_bounds(window)
             rows = list(_visible_appointments(workspace, now).filter(
@@ -189,7 +216,7 @@ class InterviewAvailabilityService:
             raise InterviewValidationError("Choisissez une plage de disponibilité et une action valides.")
 
         self.referentials._save(workspace, revision, config)
-        return self._state(workspace, validator_id if self_service else None)
+        return {**self._state(workspace, validator_id if self_service else None), **changes}
 
     def _cover_absence(self, workspace, training, data, owner, window, rows, active, now):
         validators = workspace.distribution["validators"]

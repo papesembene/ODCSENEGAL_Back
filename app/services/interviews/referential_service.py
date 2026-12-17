@@ -275,8 +275,6 @@ class ReferentialInterviews:
             raise InterviewValidationError("Sélectionnez des validateurs actifs rattachés à ce référentiel.")
         config = workspace.distribution
         previous = config["validators"]
-        if selected and not config.get("links") and not any(item.get("teams_url") for item in previous.values()):
-            raise InterviewValidationError("Importez d’abord les liens de réunion.")
         assigned = assignments.assignment_map(str(workspace.id))
         assigned_counts = Counter(assigned[cid] for cid in workspace_candidate_ids(workspace, assigned))
         if any(assigned_counts.get(user_id) and user_id not in selected for user_id in previous):
@@ -415,7 +413,10 @@ class ReferentialInterviews:
         assigned_counts = Counter(already[str(candidate.id)] for candidate in candidates if str(candidate.id) in already)
         if not flexible and any(assigned_counts.get(user_id, 0) > capacity for user_id in validators):
             raise InterviewValidationError("La limite est inférieure à un effectif déjà affecté.")
-        schedule = normalize_schedule(data.get("schedule"))
+        now = datetime.utcnow()
+        schedule = normalize_schedule(
+            data.get("schedule"), default_start_date=now.date().isoformat() if flexible else None,
+        )
         preview = data.get("preview") is True
         seed = data.get("seed")
         if seed is None and not preview:
@@ -429,7 +430,6 @@ class ReferentialInterviews:
         Random(seed).shuffle(pending)
         existing = {user_id: assigned_counts.get(user_id, 0) for user_id in validators}
         counts = dict(existing)
-        now = datetime.utcnow()
         free = {user_id: plan_times(
             schedule, self._busy(user_id), min(len(pending), capacity - counts[user_id]), now,
             windows=item.get("availability", []),

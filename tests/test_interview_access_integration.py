@@ -314,11 +314,13 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
                 return self.client.post(path, headers=self.headers, json={"action": name, **values})
 
             links = [f"https://teams.microsoft.com/l/meetup-join/example-{index}" for index in (1, 2, 3)]
-            self.assertEqual(400, action("settings", revision=0, validators=validators).status_code)
-            self.assertEqual(400, action("links", revision=0, links=[links[0], links[0]]).status_code)
-            self.assertEqual(200, action("links", revision=0, links=links).status_code)
-            self.assertEqual(400, action("settings", revision=1, validators=ids).status_code)
-            self.assertEqual(200, action("settings", revision=1, validators=validators).status_code)
+            self.assertEqual(400, action("settings", revision=0, validators=ids).status_code)
+            self.assertEqual(200, action("settings", revision=0, validators=validators).status_code)
+            selected = self.get("referentials/dev-data").json["data"]["validators"]
+            self.assertEqual({validator_id: None for validator_id in validators},
+                             {row["id"]: row["teams_url"] for row in selected})
+            self.assertEqual(400, action("links", revision=1, links=[links[0], links[0]]).status_code)
+            self.assertEqual(200, action("links", revision=1, links=links).status_code)
             schedule = {
                 "start_date": "2035-12-03", "day_start": "09:00", "day_end": "10:00", "duration": 20,
                 "breaks": [{"start": "09:20", "end": "09:40"}], "skip_weekends": True,
@@ -539,6 +541,77 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
         self.assertEqual(2, len(evaluations))
         self.assertEqual({visible_slot["id"]}, {row["slot_id"] for row in evaluations})
 
+    def test_common_period_and_custom_repetition_add_only_available_hours(self):
+        now = datetime.utcnow()
+        friday = (now + timedelta(days=(4 - now.weekday()) % 7 + 7)).date()
+        saturday, sunday, monday = (friday + timedelta(days=offset) for offset in (1, 2, 3))
+        source = CandidatureCampaign(title="Calendrier commun", formation="dev-data", status="published",
+                                     start_at=now - timedelta(days=1), end_at=now + timedelta(days=20)).save()
+        self.addCleanup(source.delete)
+        admin = User(email="period-admin@example.com", is_admin=True, admin_type="super_admin",
+                     profile_type="student", password_hash="fixture").save()
+        members = [User(email=f"period-member-{index}@example.com", is_admin=True, admin_type="competences",
+                        profile_type="student", password_hash="fixture",
+                        profile_data={"admin_scope": "interview_member", "interview_role": "validator",
+                                      "interview_formations": ["dev-data"]}).save() for index in (1, 2)]
+        for actor in [admin, *members]:
+            self.addCleanup(actor.delete)
+        first, second = members
+        first_id, second_id = str(first.id), str(second.id)
+        endpoint = "/api/admin/interviews/referentials/dev-data"
+        availability = endpoint + "/availability"
+        mine = "/api/admin/interviews/my-availability"
+
+        def post(path, values, actor=admin, status=200):
+            with patch("app.utils.auth_decorators.AuthService.verify_token", return_value=actor):
+                response = self.client.post(path, headers=self.headers, json={"campaign_id": str(source.id), **values})
+            self.assertEqual(status, response.status_code, response.get_data(as_text=True))
+            return response.json.get("data")
+
+        period = {
+            "start_date": friday.isoformat(), "end_date": monday.isoformat(), "weekdays": [0, 4, 5],
+            "ranges": [{"start": "08:00", "end": "10:00"}, {"start": "14:00", "end": "17:00"}],
+        }
+        post(endpoint, {"action": "links", "revision": 0, "links": [
+            {"email": first.email, "url": "https://meet.google.com/abc-defg-hij"},
+            {"email": second.email, "url": "https://teams.microsoft.com/l/meetup-join/period-test"},
+        ]})
+        with patch("app.routes.interview_routes.availability_service.now", return_value=now):
+            setup = {"operation": "set_period", "revision": 1, "period": period}
+            post(availability, {**setup, "period": {**period, "weekdays": []}}, status=400)
+            post(mine, {**setup, "formation": "dev-data"}, first, status=403)
+            common = post(availability, setup)
+            self.assertEqual((period, {first_id: [], second_id: []}), (common["period"], common["validators"]))
+
+            initial = post(mine, {"operation": "add", "formation": "dev-data", "revision": common["revision"],
+                                  "start": f"{friday}T08:30", "end": f"{friday}T09:00"}, first)
+            original = initial["validators"][first_id][0]
+            applied = post(mine, {"operation": "use_period", "formation": "dev-data", "revision": initial["revision"]}, first)
+            windows = applied["validators"][first_id]
+            self.assertEqual((7, {first_id}), (applied["added"], set(applied["validators"])))
+            self.assertEqual({friday.isoformat(), saturday.isoformat(), monday.isoformat()},
+                             {window["start"][:10] for window in windows})
+            self.assertIn(original, windows)
+            self.assertEqual([("08:00", "08:30"), ("08:30", "09:00"), ("09:00", "10:00"), ("14:00", "17:00")],
+                             [(window["start"][11:], window["end"][11:]) for window in windows
+                              if window["start"].startswith(friday.isoformat())])
+            repeated = post(mine, {"operation": "use_period", "formation": "dev-data", "revision": applied["revision"]}, first)
+            self.assertEqual((0, applied["revision"], windows),
+                             (repeated["added"], repeated["revision"], repeated["validators"][first_id]))
+
+            custom = post(mine, {"operation": "add_period", "formation": "dev-data", "revision": repeated["revision"],
+                                 "period": {**period, "weekdays": [0, 4], "ranges": [{"start": "16:00", "end": "18:00"}]}}, second)
+            self.assertEqual([f"{friday}T16:00", f"{monday}T16:00"],
+                             [window["start"] for window in custom["validators"][second_id]])
+            saturday_window = next(window for window in windows if window["start"] == f"{saturday}T08:00")
+            removed = post(availability, {"operation": "remove", "validator_id": first_id,
+                                          "revision": custom["revision"], "window_id": saturday_window["id"]})
+            self.assertEqual({first_id, second_id}, set(removed["validators"]))
+            self.assertEqual([window for window in windows if window["id"] != saturday_window["id"]],
+                             removed["validators"][first_id])
+            self.assertFalse(any(window["start"].startswith(sunday.isoformat())
+                                 for rows in removed["validators"].values() for window in rows))
+
     def test_confirmed_availability_and_replacement_keep_candidate_link_current(self):
         now = datetime.utcnow()
         friday = (now + timedelta(days=(4 - now.weekday()) % 7 + 7)).replace(hour=9, minute=0, second=0, microsecond=0)
@@ -612,10 +685,14 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             workspace_id = str(InterviewCampaign.objects(candidature_campaign_id=str(source.id)).get().id)
             self.addCleanup(EmailJob.objects(batch_key=workspace_id).delete)
             slot = add(first, 1, friday, friday + timedelta(minutes=45))["validators"][str(first.id)][0]
-            schedule = {"start_date": friday.date().isoformat(), "day_start": "09:00", "day_end": "17:00",
+            schedule = {"start_date": "", "day_start": "09:00", "day_end": "17:00",
                         "duration": 15, "breaks": [], "skip_sunday": True}
-            dispatch = {"action": "dispatch", "revision": 2, "per_validator": 10,
+            dispatch = {"action": "dispatch", "revision": 2, "per_validator": 10, "validator_id": str(first.id),
                         "schedule": schedule, "require_availability": True}
+            later_preview = post(endpoint, {
+                **dispatch, "preview": True, "schedule": {**schedule, "start_date": saturday.date().isoformat()},
+            })
+            self.assertEqual((0, 4), (later_preview["new_assignments"], later_preview["unassigned"]))
             preview = post(endpoint, {**dispatch, "preview": True})
             self.assertEqual((3, 1), (preview["new_assignments"], preview["unassigned"]))
             post(endpoint, {**dispatch, "seed": preview["seed"], "plan": preview["plan"]})

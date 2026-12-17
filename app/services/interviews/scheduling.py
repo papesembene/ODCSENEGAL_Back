@@ -26,11 +26,14 @@ def _minutes(value):
     return value.hour * 60 + value.minute
 
 
-def normalize_schedule(data):
+def normalize_schedule(data, *, default_start_date=None):
     if not isinstance(data, dict):
         raise InterviewValidationError("Renseignez les horaires des entretiens.")
+    start_date_text = data.get("start_date")
+    if start_date_text in (None, ""):
+        start_date_text = default_start_date
     try:
-        start_date = date.fromisoformat(data.get("start_date") or "")
+        start_date = date.fromisoformat(start_date_text)
     except (TypeError, ValueError) as error:
         raise InterviewValidationError("Indiquez la date de début des entretiens.") from error
     day_start = _clock(data.get("day_start"), "Heure de début")
