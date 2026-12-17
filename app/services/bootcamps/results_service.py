@@ -21,6 +21,8 @@ from app.services.email_outbox import EmailDeferred, EmailOutbox
 from app.services.interviews.exceptions import InterviewConflictError, InterviewValidationError
 from app.services.interviews.ranking_service import _actor
 from app.services.interviews.referential_service import ReferentialInterviews
+from app.services.interviews.candidate_scope import workspace_candidate_ids
+from app.services.candidatures.current_edition import current_edition_campaign_ids
 
 
 RESULT_KIND = "final_result"
@@ -83,12 +85,14 @@ class FinalResultsService:
     def __init__(self, referentials=None):
         self.referentials = referentials or ReferentialInterviews()
 
-    def _context(self, formation, campaign_id):
-        workspace, training, source = self.referentials._workspace(formation, campaign_id=campaign_id)
+    def _context(self, formation, campaign_id, *, writable=False):
+        workspace, training, source = self.referentials._workspace(formation, campaign_id=campaign_id, writable=writable)
         if not workspace or not source:
             raise InterviewValidationError("Aucun entretien organisé pour ce référentiel et cette campagne.")
         bootcamps = {str(item.id): item for item in Bootcamp.objects(formation=training["code"], candidature_campaign_id=str(source.id))}
         participants = list(BootcampParticipant.objects(bootcamp_id__in=list(bootcamps))) if bootcamps else []
+        eligible_ids = {str(item.id) for item in self.referentials._eligible(training, str(source.id))}
+        participants = [item for item in participants if item.candidate_id in eligible_ids]
         return workspace, training, source, bootcamps, participants
 
     @staticmethod
@@ -123,9 +127,9 @@ class FinalResultsService:
             raise InterviewConflictError("Les résultats ont changé depuis la validation : validez de nouveau les résultats.")
 
     @staticmethod
-    def _latest_jobs(workspace_id):
+    def _latest_jobs(jobs):
         latest = {}
-        for job in EmailJob.objects(kind=RESULT_KIND, batch_key=workspace_id).order_by("created_at").only(
+        for job in jobs.order_by("created_at").only(
             "candidate_id", "group_id", "status", "created_at", "sent_at", "last_error",
         ):
             latest[job.candidate_id] = job
@@ -137,7 +141,8 @@ class FinalResultsService:
         candidates = {str(item.id): item for item in Candidature.objects(id__in=[row.candidate_id for row in participants]).only(
             "first_name", "last_name", "email", "phone",
         )} if participants else {}
-        jobs = self._latest_jobs(str(workspace.id))
+        visible_jobs = EmailJob.objects(kind=RESULT_KIND, batch_key=str(workspace.id), candidate_id__in=list(candidates))
+        jobs = self._latest_jobs(visible_jobs)
         rows = []
         for participant in participants:
             bootcamp = bootcamps[participant.bootcamp_id]
@@ -169,13 +174,13 @@ class FinalResultsService:
                           "draft": sum(item.status == "draft" for item in bootcamps.values())},
             "templates": results.get("templates") or DEFAULT_TEMPLATES, "placeholders": list(PLACEHOLDERS),
             "history": results.get("history", []), "rows": rows,
-            "emails": EmailOutbox.summarize(EmailJob.objects(kind=RESULT_KIND, batch_key=str(workspace.id))),
+            "emails": EmailOutbox.summarize(visible_jobs),
         }
 
     def all_results(self, campaign_id=None):
         """Every Bootcamp participant of every referential for a campaign, for the cross-referential list."""
         rows = []
-        for item in self.referentials.overview(campaign_id):
+        for item in self.referentials.overview(campaign_id, published_default=True):
             label = item.get("candidature_campaign")
             if not label:
                 continue
@@ -184,6 +189,8 @@ class FinalResultsService:
                 continue
             bootcamps = {str(bootcamp.id): bootcamp for bootcamp in Bootcamp.objects(formation=training["code"], candidature_campaign_id=str(source.id))}
             participants = list(BootcampParticipant.objects(bootcamp_id__in=list(bootcamps))) if bootcamps else []
+            eligible_ids = {str(candidate.id) for candidate in self.referentials._eligible(training, str(source.id))}
+            participants = [participant for participant in participants if participant.candidate_id in eligible_ids]
             if not participants:
                 continue
             ids = [participant.candidate_id for participant in participants]
@@ -193,7 +200,7 @@ class FinalResultsService:
             interviews = {evaluation.candidature_id: evaluation.questionnaire for evaluation in InterviewEvaluation.objects(
                 campaign_id=str(workspace.id), candidature_id__in=ids,
             ).only("candidature_id", "questionnaire")}
-            jobs = self._latest_jobs(str(workspace.id))
+            jobs = self._latest_jobs(EmailJob.objects(kind=RESULT_KIND, batch_key=str(workspace.id), candidate_id__in=ids))
             for participant in participants:
                 bootcamp = bootcamps[participant.bootcamp_id]
                 candidate = candidates.get(participant.candidate_id)
@@ -228,7 +235,7 @@ class FinalResultsService:
     def validate(self, formation, data, admin):
         if not isinstance(data, dict) or data.get("confirmed") is not True:
             raise InterviewValidationError("Confirmez la validation des résultats.")
-        workspace, _, _, bootcamps, participants = self._context(formation, data.get("campaign_id"))
+        workspace, _, _, bootcamps, participants = self._context(formation, data.get("campaign_id"), writable=True)
         open_bootcamps = [item.title for item in bootcamps.values() if item.status == "launched"]
         if open_bootcamps:
             raise InterviewValidationError("Résultats non soumis par le coach : " + ", ".join(open_bootcamps) + ".")
@@ -248,7 +255,7 @@ class FinalResultsService:
     def save_templates(self, formation, data, admin):
         if not isinstance(data, dict):
             raise InterviewValidationError("Modèles invalides.")
-        workspace, _, _, _, _ = self._context(formation, data.get("campaign_id"))
+        workspace, _, _, _, _ = self._context(formation, data.get("campaign_id"), writable=True)
         results = dict(workspace.final_results or {})
         results["templates"] = _templates(data.get("templates"))
         results["templates_updated"] = {"at": datetime.utcnow().isoformat() + "Z", "by": _actor(admin)}
@@ -276,7 +283,7 @@ class FinalResultsService:
         """Queue the result e-mail for the chosen candidates; already notified decisions are skipped."""
         if not isinstance(data, dict) or data.get("confirmed") is not True:
             raise InterviewValidationError("Confirmez l’envoi des résultats.")
-        workspace, training, _, bootcamps, participants = self._context(formation, data.get("campaign_id"))
+        workspace, training, _, bootcamps, participants = self._context(formation, data.get("campaign_id"), writable=True)
         results = dict(workspace.final_results or {})
         self._require_current_approval(results, bootcamps, participants)
         wanted = data.get("candidate_ids")
@@ -330,10 +337,11 @@ class FinalResultsService:
         return {"queued": len(operations), "skipped": skipped, "counts": counts}
 
     def retry(self, formation, data):
-        workspace, _, _, bootcamps, participants = self._context(formation, (data or {}).get("campaign_id"))
+        workspace, _, _, bootcamps, participants = self._context(formation, (data or {}).get("campaign_id"), writable=True)
         self._require_current_approval(workspace.final_results or {}, bootcamps, participants)
         outbox = EmailOutbox()
-        jobs = EmailJob.objects(kind=RESULT_KIND, batch_key=str(workspace.id))
+        jobs = EmailJob.objects(kind=RESULT_KIND, batch_key=str(workspace.id),
+                                candidate_id__in=[item.candidate_id for item in participants])
         outbox.requeue(jobs)
         return outbox.summarize(jobs)
 
@@ -345,8 +353,13 @@ class FinalResultOutbox(EmailOutbox):
         payload = job.payload or {}
         if not candidate or candidate.email != payload.get("email"):
             return None
-        workspace = InterviewCampaign.objects(id=job.batch_key).only("final_results").first() if ObjectId.is_valid(job.batch_key) else None
+        workspace = InterviewCampaign.objects(id=job.batch_key).only(
+            "final_results", "formation", "candidature_campaign_id",
+        ).first() if ObjectId.is_valid(job.batch_key) else None
         if not workspace:
+            return None
+        if (workspace.candidature_campaign_id not in current_edition_campaign_ids()
+                or not workspace_candidate_ids(workspace, [job.candidate_id])):
             return None
         bootcamps = {str(item.id): item for item in Bootcamp.objects(interview_campaign_id=job.batch_key).only(
             "status", "submission_revision",

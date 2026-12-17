@@ -2,6 +2,7 @@ from collections import Counter
 """Optional real-Mongo checks: TEST_LOCAL_MONGO=1, isolated disposable database."""
 
 import os
+import re
 import unittest
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -17,9 +18,10 @@ from app.models.candidature_campaign import CandidatureCampaign
 from app.models.email_job import EmailJob
 from app.models.interview import InterviewCampaign, InterviewEvaluation, InterviewSlot
 from app.models.user import User
-from app.routes.interview_routes import interview_bp
+from app.routes.interview_routes import interview_bp, interview_public_bp
 from app.routes.admin_routes import admin_bp
 from app.services.interviews.evaluation_service import InterviewEvaluationService
+from app.services.interviews.availability import InterviewPresenceAlerts, PRESENCE_ALERT_KIND
 from app.services.interviews.questionnaire import generate_questions
 from app.services.interviews.query_service import InterviewQueryService
 from app.services.interviews.referential_service import InterviewInvitationOutbox, ValidatorScheduleOutbox
@@ -67,6 +69,7 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             ).save()
         app = Flask(__name__)
         app.register_blueprint(interview_bp, url_prefix="/api/admin")
+        app.register_blueprint(interview_public_bp, url_prefix="/api/interviews")
         app.register_blueprint(admin_bp, url_prefix="/api/admin")
         self.client = app.test_client()
         self.auth = patch("app.utils.auth_decorators.AuthService.verify_token", return_value=self.admin)
@@ -80,6 +83,38 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
 
     def get(self, path):
         return self.client.get("/api/admin/interviews/" + path, headers=self.headers)
+
+    def test_capabilities_return_only_assigned_interviews_of_the_current_edition(self):
+        source = CandidatureCampaign(
+            title="Current", promotion="Current", formation="all", status="published",
+            start_at=self.now - timedelta(hours=1), end_at=self.now + timedelta(hours=1),
+        ).save()
+        previous = CandidatureCampaign(
+            title="Previous", promotion="Previous", formation="all", status="archived",
+            start_at=self.now - timedelta(days=370), end_at=self.now - timedelta(days=350),
+        ).save()
+        self.addCleanup(source.delete)
+        self.addCleanup(previous.delete)
+        self.campaign.update(set__candidature_campaign_id=str(source.id))
+        old_workspace = InterviewCampaign(name="Previous interviews", formation="data",
+                                          candidature_campaign_id=str(previous.id)).save()
+        self.admin.profile_data["interview_role"] = "validator"
+        validator_id = str(self.admin.id)
+        self.slots["past"].update(set__campaign_id=str(old_workspace.id), set__assigned_validator_ids=[validator_id])
+        self.slots["future"].update(set__assigned_validator_ids=[str(ObjectId())])
+
+        # Membership in the old edition or a filter assignment in this edition is insufficient.
+        response = self.get("capabilities")
+        self.assertEqual(200, response.status_code, response.json)
+        self.assertEqual({"is_interview_member": True, "can_manage_questions": False,
+                          "validator_campaign_ids": []}, response.json["data"])
+
+        for slot_name in ("current", "future"):
+            self.slots[slot_name].update(set__assigned_validator_ids=[validator_id])
+        response = self.get("capabilities")
+        self.assertEqual(200, response.status_code, response.json)
+        self.assertEqual({"is_interview_member": True, "can_manage_questions": True,
+                          "validator_campaign_ids": [str(self.campaign.id)]}, response.json["data"])
 
     def test_interviews_default_to_published_campaign_even_after_registrations_close(self):
         now = datetime.utcnow()
@@ -98,6 +133,14 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
         ).save()
         for campaign in (past, archived, upcoming):
             self.addCleanup(campaign.delete)
+        previous = InterviewCampaign(
+            name="Entretiens de la promotion précédente", formation=formation,
+            referential_key=f"{formation}:{archived.id}", candidature_campaign_id=str(archived.id),
+            distribution={"revision": 7, "validators": {"v1": {
+                "slot_id": str(ObjectId()), "candidates": [str(ObjectId())], "slots": {},
+            }}},
+        ).save()
+        previous_document = InterviewCampaign._get_collection().find_one({"_id": previous.id})
 
         administrator = SimpleNamespace(id=ObjectId(), admin_type="super_admin", is_admin=True, profile_data={})
         with patch("app.utils.auth_decorators.AuthService.verify_token", return_value=administrator):
@@ -107,12 +150,33 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             self.assertEqual((str(past.id), "closed"),
                              (row["candidature_campaign"]["id"], row["candidature_campaign"]["lifecycle_status"]))
             detail = f"referentials/{formation}"
-            self.assertEqual(str(past.id), self.get(detail).json["data"]["candidature_campaign"]["id"])
-            self.assertEqual(str(archived.id), self.get(f"{detail}?campaign_id={archived.id}").json["data"]["candidature_campaign"]["id"])
+            current = self.get(detail).json["data"]
+            self.assertEqual(str(past.id), current["candidature_campaign"]["id"])
+            self.assertEqual("", current["workspace_id"])
+            self.assertFalse(current["read_only"])
+            history = self.get(f"{detail}?campaign_id={archived.id}")
+            self.assertEqual(400, history.status_code)
+            blocked = self.client.post(f"/api/admin/interviews/{detail}", headers=self.headers, json={
+                "action": "prepare_questions", "campaign_id": str(archived.id),
+            })
+            self.assertEqual(400, blocked.status_code, blocked.json)
+            archived.update(
+                set__status="published", set__start_at=now - timedelta(days=380), set__end_at=now - timedelta(days=370),
+            )
+            previous_promotion = self.get(f"{detail}?campaign_id={archived.id}")
+            self.assertEqual(400, previous_promotion.status_code)
+            blocked = self.client.post(f"/api/admin/interviews/{detail}", headers=self.headers, json={
+                "action": "prepare_questions", "campaign_id": str(archived.id),
+            })
+            self.assertEqual(400, blocked.status_code, blocked.json)
+            archived.update(set__status="archived")
+            self.assertEqual(previous_document, InterviewCampaign._get_collection().find_one({"_id": previous.id}))
+            self.assertEqual(0, InterviewEvaluation.objects(campaign_id=str(previous.id)).count())
+            self.assertFalse(InterviewCampaign.objects(candidature_campaign_id=str(past.id)).first())
 
             past.update(set__status="archived")
-            future = self.get(detail).json["data"]["candidature_campaign"]
-            self.assertEqual((str(upcoming.id), "upcoming"), (future["id"], future["lifecycle_status"]))
+            self.assertIsNone(self.get(detail).json["data"]["candidature_campaign"])
+            self.assertNotIn(formation, [item["formation"] for item in self.get("overview").json["data"]])
             response = self.client.post(f"/api/admin/interviews/{detail}", headers=self.headers, json={
                 "action": "links", "revision": 0, "campaign_id": str(upcoming.id),
                 "links": ["https://teams.microsoft.com/l/meetup-join/test"],
@@ -163,7 +227,7 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             "/api/admin/interviews/capabilities", headers=new_headers,
         ).status_code)
 
-    def test_direct_campaign_only_uses_linked_or_unambiguous_historical_candidatures(self):
+    def test_direct_campaign_uses_linked_or_unlinked_candidates_inside_its_window(self):
         start = self.now - timedelta(days=2)
         source = CandidatureCampaign(
             title="Source", formation="data", status="published", start_at=start, end_at=self.now,
@@ -183,11 +247,14 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             ("ambiguous", "data", None, self.now),
             ("outside", "data", None, start - timedelta(days=1)),
             ("wrong-training", "hackeuses", str(source.id), start),
+            ("other-site", "data", str(source.id), start),
+            ("unknown-site", "data", str(source.id), start),
         ):
             Candidature(
                 first_name=name, last_name="Diop", email=f"{name}@example.com", phone="+221771234567",
                 date_of_birth=datetime(2000, 10, 19).date(), place_of_birth="Dakar", gender="male",
-                cni_or_passport_number=name, nationality="Sénégal", region_of_residence="Dakar",
+                cni_or_passport_number=name, nationality="Sénégal", region_of_residence="Thiès" if name == "linked" else "Dakar",
+                training_site={"other-site": "thies", "unknown-site": ""}.get(name, "dakar"),
                 computer_skills=True, available_for_10_months=True, desired_training=formation,
                 accept_conditions=True, candidature_campaign_id=campaign_id, created_at=created_at,
             ).save()
@@ -247,11 +314,13 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
                 return self.client.post(path, headers=self.headers, json={"action": name, **values})
 
             links = [f"https://teams.microsoft.com/l/meetup-join/example-{index}" for index in (1, 2, 3)]
-            self.assertEqual(400, action("settings", revision=0, validators=validators).status_code)
-            self.assertEqual(400, action("links", revision=0, links=[links[0], links[0]]).status_code)
-            self.assertEqual(200, action("links", revision=0, links=links).status_code)
-            self.assertEqual(400, action("settings", revision=1, validators=ids).status_code)
-            self.assertEqual(200, action("settings", revision=1, validators=validators).status_code)
+            self.assertEqual(400, action("settings", revision=0, validators=ids).status_code)
+            self.assertEqual(200, action("settings", revision=0, validators=validators).status_code)
+            selected = self.get("referentials/dev-data").json["data"]["validators"]
+            self.assertEqual({validator_id: None for validator_id in validators},
+                             {row["id"]: row["teams_url"] for row in selected})
+            self.assertEqual(400, action("links", revision=1, links=[links[0], links[0]]).status_code)
+            self.assertEqual(200, action("links", revision=1, links=links).status_code)
             schedule = {
                 "start_date": "2035-12-03", "day_start": "09:00", "day_end": "10:00", "duration": 20,
                 "breaks": [{"start": "09:20", "end": "09:40"}], "skip_weekends": True,
@@ -403,9 +472,10 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             self.assertEqual((0, 0, ""), (fresh["eligible"], fresh["assigned"], fresh["workspace_id"]))
             self.assertEqual(200, action("links", revision=0, campaign_id=str(newer.id), links=[links[0]]).status_code)
             fresh = self.get("referentials/dev-data").json["data"]
-            previous = self.get(f"referentials/dev-data?campaign_id={source.id}").json["data"]
-            self.assertNotEqual(previous["workspace_id"], fresh["workspace_id"])
-            self.assertEqual((5, 4), (previous["eligible"], previous["assigned"]))
+            previous = self.get(f"referentials/dev-data?campaign_id={source.id}")
+            self.assertEqual(400, previous.status_code)
+            self.assertTrue(InterviewCampaign.objects(id=self.campaign.id).first())
+            self.assertEqual(3, InterviewEvaluation.objects(campaign_id=str(self.campaign.id)).count())
             newer.update(set__start_at=now - timedelta(days=2), set__end_at=now - timedelta(days=1))
             self.assertEqual(str(newer.id), self.get("referentials/dev-data").json["data"]["candidature_campaign"]["id"])
 
@@ -470,6 +540,245 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
         self.assertTrue(visible_slot["teams_url"] in links)
         self.assertEqual(2, len(evaluations))
         self.assertEqual({visible_slot["id"]}, {row["slot_id"] for row in evaluations})
+
+    def test_common_period_and_custom_repetition_add_only_available_hours(self):
+        now = datetime.utcnow()
+        friday = (now + timedelta(days=(4 - now.weekday()) % 7 + 7)).date()
+        saturday, sunday, monday = (friday + timedelta(days=offset) for offset in (1, 2, 3))
+        source = CandidatureCampaign(title="Calendrier commun", formation="dev-data", status="published",
+                                     start_at=now - timedelta(days=1), end_at=now + timedelta(days=20)).save()
+        self.addCleanup(source.delete)
+        admin = User(email="period-admin@example.com", is_admin=True, admin_type="super_admin",
+                     profile_type="student", password_hash="fixture").save()
+        members = [User(email=f"period-member-{index}@example.com", is_admin=True, admin_type="competences",
+                        profile_type="student", password_hash="fixture",
+                        profile_data={"admin_scope": "interview_member", "interview_role": "validator",
+                                      "interview_formations": ["dev-data"]}).save() for index in (1, 2)]
+        for actor in [admin, *members]:
+            self.addCleanup(actor.delete)
+        first, second = members
+        first_id, second_id = str(first.id), str(second.id)
+        endpoint = "/api/admin/interviews/referentials/dev-data"
+        availability = endpoint + "/availability"
+        mine = "/api/admin/interviews/my-availability"
+
+        def post(path, values, actor=admin, status=200):
+            with patch("app.utils.auth_decorators.AuthService.verify_token", return_value=actor):
+                response = self.client.post(path, headers=self.headers, json={"campaign_id": str(source.id), **values})
+            self.assertEqual(status, response.status_code, response.get_data(as_text=True))
+            return response.json.get("data")
+
+        period = {
+            "start_date": friday.isoformat(), "end_date": monday.isoformat(), "weekdays": [0, 4, 5],
+            "ranges": [{"start": "08:00", "end": "10:00"}, {"start": "14:00", "end": "17:00"}],
+        }
+        post(endpoint, {"action": "links", "revision": 0, "links": [
+            {"email": first.email, "url": "https://meet.google.com/abc-defg-hij"},
+            {"email": second.email, "url": "https://teams.microsoft.com/l/meetup-join/period-test"},
+        ]})
+        with patch("app.routes.interview_routes.availability_service.now", return_value=now):
+            setup = {"operation": "set_period", "revision": 1, "period": period}
+            post(availability, {**setup, "period": {**period, "weekdays": []}}, status=400)
+            post(mine, {**setup, "formation": "dev-data"}, first, status=403)
+            common = post(availability, setup)
+            self.assertEqual((period, {first_id: [], second_id: []}), (common["period"], common["validators"]))
+
+            initial = post(mine, {"operation": "add", "formation": "dev-data", "revision": common["revision"],
+                                  "start": f"{friday}T08:30", "end": f"{friday}T09:00"}, first)
+            original = initial["validators"][first_id][0]
+            applied = post(mine, {"operation": "use_period", "formation": "dev-data", "revision": initial["revision"]}, first)
+            windows = applied["validators"][first_id]
+            self.assertEqual((7, {first_id}), (applied["added"], set(applied["validators"])))
+            self.assertEqual({friday.isoformat(), saturday.isoformat(), monday.isoformat()},
+                             {window["start"][:10] for window in windows})
+            self.assertIn(original, windows)
+            self.assertEqual([("08:00", "08:30"), ("08:30", "09:00"), ("09:00", "10:00"), ("14:00", "17:00")],
+                             [(window["start"][11:], window["end"][11:]) for window in windows
+                              if window["start"].startswith(friday.isoformat())])
+            repeated = post(mine, {"operation": "use_period", "formation": "dev-data", "revision": applied["revision"]}, first)
+            self.assertEqual((0, applied["revision"], windows),
+                             (repeated["added"], repeated["revision"], repeated["validators"][first_id]))
+
+            custom = post(mine, {"operation": "add_period", "formation": "dev-data", "revision": repeated["revision"],
+                                 "period": {**period, "weekday_ranges": [
+                                     {"weekday": 0, "ranges": [{"start": "10:00", "end": "14:00"}]},
+                                     {"weekday": 4, "ranges": [{"start": "08:00", "end": "11:00"}]},
+                                 ]}}, second)
+            self.assertEqual([f"{friday}T08:00", f"{monday}T10:00"],
+                             [window["start"] for window in custom["validators"][second_id]])
+            self.assertEqual([f"{friday}T11:00", f"{monday}T14:00"],
+                             [window["end"] for window in custom["validators"][second_id]])
+            workspace = InterviewCampaign.objects(candidature_campaign_id=str(source.id)).get()
+            InterviewEvaluation(
+                campaign_id=str(workspace.id), candidature_id=str(ObjectId()), validator_id=second_id,
+                scheduled_at=datetime.fromisoformat(f"{friday}T08:30"), scheduled_minutes=15,
+            ).save()
+            tuesday = monday + timedelta(days=1)
+            replacement_request = {
+                "operation": "replace_period", "formation": "dev-data", "revision": custom["revision"],
+                "period": {**period, "end_date": tuesday.isoformat(), "weekday_ranges": [
+                    {"weekday": 0, "ranges": [{"start": "11:00", "end": "12:00"}]},
+                    {"weekday": 1, "ranges": [{"start": "08:00", "end": "11:00"}]},
+                ]},
+            }
+            replaced = post(mine, replacement_request, second)
+            self.assertEqual((1, 2), (replaced["removed"], replaced["added"]))
+            self.assertEqual([(f"{friday}T08:00", f"{friday}T11:00", 1),
+                              (f"{monday}T11:00", f"{monday}T12:00", 0),
+                              (f"{tuesday}T08:00", f"{tuesday}T11:00", 0)],
+                             [(window["start"], window["end"], window["booked"])
+                              for window in replaced["validators"][second_id]])
+            retried = post(mine, {**replacement_request, "revision": replaced["revision"]}, second)
+            self.assertEqual((0, 0, replaced["revision"]), (retried["removed"], retried["added"], retried["revision"]))
+            saturday_window = next(window for window in windows if window["start"] == f"{saturday}T08:00")
+            removed = post(availability, {"operation": "remove", "validator_id": first_id,
+                                          "revision": replaced["revision"], "window_id": saturday_window["id"]})
+            self.assertEqual({first_id, second_id}, set(removed["validators"]))
+            self.assertEqual([window for window in windows if window["id"] != saturday_window["id"]],
+                             removed["validators"][first_id])
+            self.assertFalse(any(window["start"].startswith(sunday.isoformat())
+                                 for rows in removed["validators"].values() for window in rows))
+
+    def test_confirmed_availability_and_replacement_keep_candidate_link_current(self):
+        now = datetime.utcnow()
+        friday = (now + timedelta(days=(4 - now.weekday()) % 7 + 7)).replace(hour=9, minute=0, second=0, microsecond=0)
+        saturday = friday + timedelta(days=1, hours=5)
+        source = CandidatureCampaign(title="Simulation disponibilité", formation="dev-data", status="published",
+                                     start_at=now - timedelta(days=1), end_at=now + timedelta(days=20)).save()
+        self.addCleanup(source.delete)
+        admin = User(email="planning-test@example.com", first_name="Awa", is_admin=True, admin_type="super_admin",
+                     profile_type="student", password_hash="test-fixture").save()
+        members = [User(email=f"availability-{index}@example.com", first_name=f"Validateur {index}",
+                        is_admin=True, admin_type="competences", profile_type="student", password_hash="test-fixture",
+                        profile_data={"admin_scope": "interview_member", "interview_role": "validator",
+                                      "interview_formations": ["dev-data"]}).save() for index in (1, 2)]
+        for user in [admin, *members]:
+            self.addCleanup(user.delete)
+        self.addCleanup(Candidature.objects(candidature_campaign_id=str(source.id)).delete)
+        first, back_up = members
+        members_ids = [str(user.id) for user in members]
+        for index in range(4):
+            Candidature(first_name=f"Simulation {index}", last_name="Diop", email=f"simulation{index}@example.com",
+                        phone="+221771234567", date_of_birth=(now - timedelta(days=23 * 365)).date(),
+                        place_of_birth="Dakar", gender="male", cni_or_passport_number=f"avail-{index}",
+                        nationality="Sénégal", region_of_residence="Dakar", training_site="dakar", desired_training="dev-data",
+                        computer_skills=True, available_for_10_months=True, accept_conditions=True,
+                        candidature_campaign_id=str(source.id), created_at=now).save()
+        self.client.application.config.update(SECRET_KEY="isolated-interview-test", FRONTEND_URL="https://odc.example.test")
+        endpoint = "/api/admin/interviews/referentials/dev-data"
+        public = "/api/interviews/appointment"
+        mine = "/api/admin/interviews/my-availability"
+        simulated_now = now
+
+        def post(path, values, actor=admin, status=200):
+            with patch("app.utils.auth_decorators.AuthService.verify_token", return_value=actor):
+                response = self.client.post(path, headers=self.headers, json={**values, "campaign_id": str(source.id)})
+            self.assertEqual(status, response.status_code, response.get_data(as_text=True))
+            return response.json.get("data")
+
+        def at(value):
+            return value.isoformat(timespec="minutes")
+
+        def add(actor, revision, start, end):
+            return post(mine, {"formation": "dev-data", "operation": "add", "revision": revision,
+                               "start": at(start), "end": at(end)}, actor)
+
+        def view(token, status=200):
+            with patch("app.routes.interview_routes.datetime") as clock:
+                clock.utcnow.return_value = simulated_now
+                result = self.client.post(public, json={"token": token})
+            self.assertEqual(status, result.status_code, result.get_data(as_text=True))
+            self.assertEqual("no-store", result.headers["Cache-Control"])
+            return result.json.get("data")
+
+        teams = "https://teams.microsoft.com/l/meetup-join/interview-example"
+        meet = "https://meet.google.com/abc-defg-hij"
+        transport = Mock(is_configured=True)
+        transport.send_html.return_value = {"sent": True}
+
+        def drain():
+            outbox = InterviewInvitationOutbox(transport=transport, now=lambda: simulated_now)
+            with self.client.application.app_context():
+                for _ in range(20):
+                    if not outbox.run_once():
+                        return
+            self.fail("The mail queue did not drain")
+
+        with (patch("app.routes.interview_routes.availability_service.now", side_effect=lambda: simulated_now),
+              patch("app.services.email_outbox.EmailTransport", return_value=transport)):
+            post(endpoint, {"action": "links", "revision": 0, "links": [
+                {"email": first.email, "url": teams}, {"email": back_up.email, "url": meet},
+            ]})
+            workspace_id = str(InterviewCampaign.objects(candidature_campaign_id=str(source.id)).get().id)
+            self.addCleanup(EmailJob.objects(batch_key=workspace_id).delete)
+            slot = add(first, 1, friday, friday + timedelta(minutes=45))["validators"][str(first.id)][0]
+            schedule = {"start_date": "", "day_start": "09:00", "day_end": "17:00",
+                        "duration": 15, "breaks": [], "skip_sunday": True}
+            dispatch = {"action": "dispatch", "revision": 2, "per_validator": 10, "validator_id": str(first.id),
+                        "schedule": schedule, "require_availability": True}
+            later_preview = post(endpoint, {
+                **dispatch, "preview": True, "schedule": {**schedule, "start_date": saturday.date().isoformat()},
+            })
+            self.assertEqual((0, 4), (later_preview["new_assignments"], later_preview["unassigned"]))
+            preview = post(endpoint, {**dispatch, "preview": True})
+            self.assertEqual((3, 1), (preview["new_assignments"], preview["unassigned"]))
+            post(endpoint, {**dispatch, "seed": preview["seed"], "plan": preview["plan"]})
+            rows = list(InterviewEvaluation.objects(validator_id=str(first.id)).order_by("scheduled_at"))
+            self.assertEqual([friday + timedelta(minutes=15 * index) for index in range(3)], [row.scheduled_at for row in rows])
+            post(endpoint, {"action": "notify", "confirmed": True, "require_availability": True, "revision": 3})
+            simulated_now = datetime.utcnow() + timedelta(seconds=1)
+            drain()
+            self.assertEqual(3, transport.send_html.call_count)
+            tokens = {call.args[0][0]: re.search(r"/entretiens/rendez-vous#([\w.-]+)", call.args[2])[1]
+                      for call in transport.send_html.call_args_list}
+            emails = [Candidature.objects(id=row.candidature_id).get().email for row in rows]
+            self.assertEqual("scheduled", view(tokens[emails[0]])["status"])
+            view("incorrect-signature", 404)
+            first_backup_window = add(back_up, 3, friday, friday + timedelta(minutes=15))["validators"][str(back_up.id)][0]
+            add(back_up, 4, saturday, saturday + timedelta(minutes=15))
+
+            simulated_now = friday - timedelta(minutes=5)
+            self.assertEqual("waiting", view(tokens[emails[0]])["status"])
+            alerts = InterviewPresenceAlerts(transport=transport, now=lambda: simulated_now)
+            alerts.enqueue()
+            alerts.enqueue()
+            self.assertEqual(1, EmailJob.objects(kind=PRESENCE_ALERT_KIND, candidate_id=str(admin.id)).count())
+            drain()
+            self.assertEqual([admin.email], transport.send_html.call_args.args[0])
+            transport.send_html.reset_mock()
+
+            absence = {"operation": "absence", "revision": 5, "validator_id": members_ids[0], "window_id": slot["id"]}
+            post(mine, {"formation": "dev-data", "operation": "ready", "revision": 5,
+                        "window_id": slot["id"]}, back_up, status=400)
+            replacement = post(endpoint + "/availability", {**absence, "preview": True})
+            self.assertEqual((1, 1, 1), (replacement["same_time"], replacement["moved"], replacement["postponed"]))
+            post(endpoint + "/availability", {**absence, "plan": replacement["plan"]})
+            self.assertEqual("waiting", view(tokens[emails[0]])["status"])
+            self.assertEqual(at(saturday) + "Z", view(tokens[emails[1]])["starts_at"])
+            self.assertEqual("postponed", view(tokens[emails[2]])["status"])
+            self.assertIsNone(rows[2].reload().validator_id)
+            self.assertEqual(str(back_up.id), rows[0].reload().validator_id)
+            post(mine, {"formation": "dev-data", "operation": "ready", "revision": 6,
+                        "window_id": first_backup_window["id"]}, back_up)
+            self.assertEqual(meet, view(tokens[emails[0]])["meeting_url"])
+            report_job = EmailJob.objects(batch_key=workspace_id, candidate_id=rows[2].candidature_id, status="pending").get()
+            report_job.update(set__status="failed")
+            post(endpoint, {"action": "notify", "confirmed": True, "retry": True, "revision": 7})
+            self.assertEqual("pending", report_job.reload().status)
+            drain()
+            self.assertEqual(3, transport.send_html.call_count)
+            self.assertTrue(any("Report de votre entretien" in call.args[1] for call in transport.send_html.call_args_list))
+            for call in transport.send_html.call_args_list:
+                self.assertIn(tokens[call.args[0][0]], call.args[2])
+            transport.send_html.reset_mock()
+            new_time = saturday + timedelta(hours=1)
+            add(back_up, 7, new_time, new_time + timedelta(minutes=15))
+            post(endpoint, {"action": "reassign", "revision": 8, "candidate_id": rows[2].candidature_id,
+                            "validator_id": str(back_up.id), "at": at(new_time), "reconvene": True})
+            self.assertEqual(at(new_time) + "Z", view(tokens[emails[2]])["starts_at"])
+            drain()
+            self.assertEqual(1, transport.send_html.call_count)
+            self.assertIn(tokens[emails[2]], transport.send_html.call_args.args[2])
 
     def test_questionnaire_routes_preserve_questions_and_lock_weighted_score(self):
         self.campaign.update(set__candidature_campaign_id=str(ObjectId()))

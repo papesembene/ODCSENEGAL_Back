@@ -8,7 +8,7 @@ from app.services.trainings.catalog import get_catalog
 from app.services.trainings.schema import TrainingCatalogError
 from app.services.trainings.service import TrainingCatalogService
 from app.services.trainings.sites import TrainingSiteService, get_sites, public_site
-from app.services.candidatures.residence import RESIDENCE_LOCATIONS
+from app.services.candidatures.residence import RESIDENCE_LOCATIONS, RESIDENCE_LOCATIONS_BY_COUNTRY
 from app.utils.auth_decorators import admin_required
 
 training_bp = Blueprint("training_catalog", __name__)
@@ -29,13 +29,15 @@ def response(data=None, status=200, error=None, **metadata):
 def public_catalog():
     return response([item for item in get_catalog() if item["status"] == "published"],
                     trainingSites=[public_site(site) for site in get_sites() if site["status"] == "active"],
-                    residenceLocations=list(RESIDENCE_LOCATIONS))
+                    residenceLocations=list(RESIDENCE_LOCATIONS),
+                    residenceLocationsByCountry={country: list(values) for country, values in RESIDENCE_LOCATIONS_BY_COUNTRY.items()})
 
 
 @training_bp.route("/admin/trainings", methods=["GET"])
 @admin_required(MANAGERS, allow_interview_members=True)
 def admin_catalog():
-    return response(get_catalog(force=True), trainingSites=get_sites(force=True), residenceLocations=list(RESIDENCE_LOCATIONS))
+    return response(get_catalog(force=True), trainingSites=get_sites(force=True), residenceLocations=list(RESIDENCE_LOCATIONS),
+                    residenceLocationsByCountry={country: list(values) for country, values in RESIDENCE_LOCATIONS_BY_COUNTRY.items()})
 
 
 @training_bp.route("/training-sites", methods=["GET"])

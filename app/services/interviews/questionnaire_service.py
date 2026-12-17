@@ -11,6 +11,7 @@ from app.models.candidature_campaign import CandidatureCampaign
 from app.models.interview import InterviewCampaign, InterviewEvaluation, InterviewSlot
 from app.models.user import User
 from app.services.interviews.access_policy import is_interview_member, slot_roles
+from app.services.interviews.candidate_scope import scope_current_evaluations
 from app.services.interviews.exceptions import (
     InterviewConflictError, InterviewForbiddenError, InterviewNotFoundError, InterviewValidationError,
 )
@@ -134,7 +135,7 @@ class InterviewQuestionnaireService:
         return self._bank_payload(questions, revision + 1, campaign)
 
     def _evaluation(self, evaluation_id, admin, *, write):
-        evaluation = InterviewEvaluation.objects(id=evaluation_id).first() if ObjectId.is_valid(evaluation_id) else None
+        evaluation = scope_current_evaluations(InterviewEvaluation.objects(id=evaluation_id)).first() if ObjectId.is_valid(evaluation_id) else None
         if not evaluation:
             raise InterviewNotFoundError("Évaluation introuvable.")
         campaign = self._campaign(evaluation.campaign_id)
@@ -163,10 +164,22 @@ class InterviewQuestionnaireService:
             **{key: value for key, value in questionnaire.items() if key not in {"draft_session", "draft_sequence"}},
             # The right letters stay on the server; the screen only needs to know if several are expected.
             "questions": [
-                {**{key: value for key, value in question.items() if key != "correct"}, "multiple": is_multiple(question)}
+                {**{key: value for key, value in question.items() if key not in {"correct", "translations"}},
+                 **InterviewQuestionnaireService._display_translation(question.get("translations")),
+                 "multiple": is_multiple(question)}
                 for question in questionnaire.get("questions", [])
             ],
         }
+
+    @staticmethod
+    def _display_translation(translations):
+        english = translations.get("en") if isinstance(translations, dict) else None
+        if not isinstance(english, dict):
+            return {}
+        display = {key: english[key] for key in ("prompt", "topic") if isinstance(english.get(key), str)}
+        if isinstance(english.get("options"), list) and all(isinstance(item, str) for item in english["options"]):
+            display["options"] = list(english["options"])
+        return {"translations": {"en": display}} if display else {}
 
     @staticmethod
     def _feedback(questionnaire):

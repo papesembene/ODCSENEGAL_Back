@@ -19,6 +19,8 @@ from app.models.test_result import TestResult
 from app.models.test import Test
 from app.models.test_violation import TestViolation
 from app.models.user import User
+from app.services.candidatures.current_edition import current_edition_campaign_ids
+from app.services.interviews.candidate_scope import scope_current_evaluations
 from app.services.interviews.access_policy import (
     is_interview_member, slot_access, utc_iso, visible_slots_condition,
 )
@@ -35,7 +37,13 @@ class InterviewQueryService:
         self.now = now or datetime.utcnow
 
     def bootstrap(self, formation=None, current_admin=None):
-        campaigns = list(self.list_campaign_documents(formation))
+        edition_ids = current_edition_campaign_ids(self.now())
+        campaigns = list(InterviewCampaign.objects(
+            candidature_campaign_id__in=edition_ids,
+        ).order_by("-created_at", "-id")) if edition_ids else []
+        if formation:
+            aliases = formation_aliases(formation)
+            campaigns = [item for item in campaigns if item.formation in aliases or item.formation in {value.lower() for value in aliases}]
         campaign_ids = [str(item.id) for item in campaigns]
         slots_query = InterviewSlot.objects.order_by("start_at")
         if formation or campaign_ids:
@@ -84,17 +92,12 @@ class InterviewQueryService:
                 "validator_campaign_ids": [],
             }
 
-        admin_id = str(current_admin.id)
-        validator_slots = InterviewSlot.objects(
-            assigned_validator_ids=admin_id,
-        ).only("campaign_id")
-        validator_campaign_ids = sorted(
-            {
-                slot.campaign_id
-                for slot in validator_slots
-                if slot.campaign_id
-            }
-        )
+        edition_ids = current_edition_campaign_ids(self.now())
+        interview_ids = InterviewCampaign.objects(candidature_campaign_id__in=edition_ids).distinct("id")
+        validator_campaign_ids = sorted(InterviewSlot.objects(
+            assigned_validator_ids=str(current_admin.id),
+            campaign_id__in=[str(interview_id) for interview_id in interview_ids],
+        ).distinct("campaign_id"))
         return {
             "is_interview_member": True,
             "can_manage_questions": bool(validator_campaign_ids),
@@ -288,9 +291,9 @@ class InterviewQueryService:
     @staticmethod
     def serialize_campaign(campaign):
         payload = campaign.to_dict()
-        payload["evaluation_count"] = InterviewEvaluation.objects(
+        payload["evaluation_count"] = scope_current_evaluations(InterviewEvaluation.objects(
             campaign_id=str(campaign.id),
-        ).count()
+        )).count()
         source_id = campaign.candidature_campaign_id
         source = CandidatureCampaign.objects(id=source_id).only("status").first() if source_id and ObjectId.is_valid(source_id) else None
         # Same rule as the questionnaire service: validators only read evaluations of an archived campaign.
@@ -401,7 +404,7 @@ class InterviewQueryService:
         if raw_conditions:
             query = query.filter(__raw__={"$and": raw_conditions})
 
-        return query
+        return scope_current_evaluations(query)
 
     def serialize_evaluations(self, evaluations):
         evaluation_list = list(evaluations)
@@ -735,9 +738,9 @@ class InterviewQueryService:
             return {}
         return {
             item["_id"]: item["count"]
-            for item in InterviewEvaluation.objects(
+            for item in scope_current_evaluations(InterviewEvaluation.objects(
                 slot_id__in=slot_ids,
-            ).aggregate(
+            )).aggregate(
                 {"$match": {"slot_id": {"$nin": [None, ""]}}},
                 {"$group": {"_id": "$slot_id", "count": {"$sum": 1}}},
             )

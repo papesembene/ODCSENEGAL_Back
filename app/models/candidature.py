@@ -18,6 +18,8 @@ class Candidature(Document):
     place_of_birth = StringField(required=True)
     gender = StringField(required=True)
     cni_or_passport_number = StringField(required=True, unique=True)
+    # Optional on historical records; adding a type never changes their number.
+    id_type = StringField(choices=("cni", "passport", "gambia_national_id"))
     nationality = StringField(required=True)
     region_of_residence = StringField(required=True)  # Région de résidence
     current_structure = StringField()         # Structure actuelle
@@ -71,7 +73,7 @@ class Candidature(Document):
     }
 
     def to_dict(self):
-        return {
+        result = {
             'id': str(self.id),
             'first_name': self.first_name,
             'last_name': self.last_name,
@@ -98,3 +100,6 @@ class Candidature(Document):
             'status': self.status if hasattr(self, 'status') else 'pending',
             'application_date': self.created_at.isoformat() if hasattr(self, 'created_at') else None
         }
+        if self.id_type:
+            result['id_type'] = self.id_type
+        return result

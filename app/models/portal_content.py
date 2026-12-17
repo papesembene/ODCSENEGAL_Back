@@ -12,6 +12,7 @@ class PortalContent(db.Document):
     title = db.StringField(required=True, max_length=180)
     summary = db.StringField(default="", max_length=280)
     body = db.StringField(default="")
+    translations = db.DictField(default=dict)
     category = db.StringField(default="", max_length=80)
     image_url = db.StringField(default="")
     link_label = db.StringField(default="")
@@ -56,6 +57,7 @@ class PortalContent(db.Document):
             "title": self.title,
             "summary": self.summary,
             "body": self.body,
+            **({"translations": self.translations} if self.translations else {}),
             "category": self.category,
             "imageUrl": self.image_url,
             "linkLabel": self.link_label,

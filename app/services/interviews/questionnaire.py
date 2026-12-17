@@ -3,6 +3,7 @@
 from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 from random import SystemRandom
+from copy import deepcopy
 import unicodedata
 
 from app.services.interviews.exceptions import InterviewValidationError
@@ -138,6 +139,28 @@ def _question(row):
         "section": section, "profile": profile if section == "technique" else "tous",
         "topic": topic, "prompt": prompt, "options": options, "correct": correct if options else "", "points": points,
     }
+    raw_translations = row.get("translations")
+    if raw_translations not in (None, {}):
+        if not isinstance(raw_translations, dict) or set(raw_translations) - {"en"}:
+            raise InterviewValidationError("Les traductions doivent contenir uniquement la version anglaise.")
+        english = raw_translations.get("en")
+        if not isinstance(english, dict) or set(english) - {"prompt", "topic", "options"}:
+            raise InterviewValidationError("Les champs de la traduction anglaise sont invalides.")
+        translated = {"prompt": _text(english.get("prompt", ""), "Question en anglais", 1000)}
+        if english.get("topic"):
+            translated["topic"] = _text(english["topic"], "Thématique en anglais", 100)
+        translated_options = english.get("options", [])
+        if not isinstance(translated_options, list):
+            raise InterviewValidationError("Les propositions en anglais sont invalides.")
+        translated_options = [_text(value, "Proposition en anglais", 350, required=False) for value in translated_options]
+        while translated_options and not translated_options[-1]:
+            translated_options.pop()
+        if len(translated_options) != len(options) or any(not value for value in translated_options):
+            raise InterviewValidationError("La traduction doit conserver le nombre et l'ordre des options.")
+        if len(set(map(normalized, translated_options))) != len(translated_options):
+            raise InterviewValidationError("Les propositions en anglais doivent être distinctes.")
+        translated["options"] = translated_options
+        question["translations"] = {"en": translated}
     if row.get("active") is False:
         question["active"] = False
     return question
@@ -193,7 +216,7 @@ def generate_questions(bank, profile, config=None):
     for section, topics in question_groups(bank, profile, config).items():
         indexes = sorted(random.sample(range(len(topics)), config[section]["count"]))
         selected.extend(random.choice(topics[index]) for index in indexes)
-    return [{**question, "id": str(index)} for index, question in enumerate(selected, start=1)]
+    return [{**deepcopy(question), "id": str(index)} for index, question in enumerate(selected, start=1)]
 
 
 def review_answers(questions, answers):

@@ -10,6 +10,7 @@ from app.models.test_result import Candidate, TestResult
 from app.services.tests.test_scoring import calculate_test_score
 from app.services.tests.campaign_scope import current_campaign_year, tests_for_campaign
 from app.services.trainings.catalog import require_training
+from app.services.tests.translations import display_translations
 
 
 class TestServiceError(Exception):
@@ -66,6 +67,7 @@ class TestManagementService:
             passingScore=data["passingScore"],
             candidatesGroup=data.get("candidatesGroup", ""),
             description=data.get("description", ""),
+            translations=self._display_translations(data.get("translations"), fields={"title", "description"}),
             questions=questions,
             status=data.get("status", "active"),
             campaignYear=current_campaign_year(),
@@ -90,6 +92,8 @@ class TestManagementService:
         if "questions" in data:
             test.questions = self._build_questions(data["questions"])
             test.totalQuestions = len(test.questions)
+        if "translations" in data:
+            test.translations = self._display_translations(data["translations"], fields={"title", "description"})
         test.updatedAt = datetime.utcnow()
         test.updatedBy = data.get("updatedBy", "")
         try:
@@ -293,9 +297,18 @@ class TestManagementService:
                 correctAnswers=item.get("correctAnswers", []),
                 score=item.get("score", 5),
                 image=item.get("image"),
+                translations=TestManagementService._display_translations(item.get("translations"),
+                    fields={"question", "options"}, options=item.get("options", [])),
             )
             for item in raw_questions or []
         ]
+
+    @staticmethod
+    def _display_translations(value, **kwargs):
+        try:
+            return display_translations(value, **kwargs)
+        except ValueError as error:
+            raise TestServiceError(str(error)) from error
 
     @staticmethod
     def _require_fields(data, fields):

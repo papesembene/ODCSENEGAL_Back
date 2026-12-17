@@ -58,6 +58,13 @@ class CandidatureServiceTest(unittest.TestCase):
         self.assertEqual("+221771234567", candidate.phone)
         self.assertEqual("campaign-id", candidate.candidature_campaign_id)
 
+    def test_submit_preserves_gambian_international_phone_numbers(self):
+        for phone, expected in (("+220 87 712 3456", "+220877123456"), ("+220 998 1234", "+2209981234")):
+            with self.subTest(phone=phone):
+                candidate = self.service.submit({**self._valid_payload(), "phone": phone, "nationality": "Gambienne"})
+                self.assertEqual(expected, candidate.phone)
+                self.assertEqual("Gambienne", candidate.nationality)
+
     def test_current_age_rules_are_enforced_per_program_before_writes(self):
         cases = [
             ("startup-school", "Agé de 25 à 40 ans", "1991-06-25", True),

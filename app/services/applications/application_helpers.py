@@ -54,7 +54,12 @@ def validate_email(value, label="Format email invalide"):
         raise ApplicationValidationError(label)
 
 
-def validate_phone(value):
+def validate_phone(value, country_code=None):
+    if country_code == "+220":
+        digits = re.sub(r"[^\d]", "", value or "")
+        if not re.fullmatch(r"(?:[2-9]\d{6}|8[367]\d{7})", digits):
+            raise ApplicationValidationError("Saisissez un numéro gambien valide à 7 ou 9 chiffres")
+        return
     if len(re.sub(r"[^\d]", "", value or "")) < 8:
         raise ApplicationValidationError(
             "Le téléphone doit contenir au moins 8 chiffres"

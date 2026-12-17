@@ -8,10 +8,11 @@ from datetime import datetime, timezone
 from flask import current_app, has_app_context
 
 from app.services.trainings.schema import TrainingCatalogError, token, training_code
+from app.services.candidatures.residence import RESIDENCE_LOCATIONS_BY_COUNTRY, site_country_code
 
 DEFAULT_SITES = [
     {"code": code, "name": name, "description": "", "status": "active", "displayOrder": index * 10,
-     "applicationDeadline": "",
+     "applicationDeadline": "", "countryCode": "SN",
      "aliases": [code, name], "version": 0}
     for index, (code, name) in enumerate([
         ("dakar", "Dakar"), ("thies", "Thiès"), ("diamniadio-uam", "Diamniadio / UAM"),
@@ -24,6 +25,8 @@ _lock = threading.RLock()
 def merge_sites(rows):
     merged = {row["code"]: deepcopy(row) for row in DEFAULT_SITES}
     merged.update({row["code"]: deepcopy(row) for row in rows})
+    for row in merged.values():
+        row["countryCode"] = site_country_code(row)
     return sorted(merged.values(), key=lambda row: (row["displayOrder"], row["name"].casefold(), row["code"]))
 
 
@@ -70,7 +73,7 @@ def site_application_open(site, now=None):
 
 
 def public_site(site):
-    return {**deepcopy(site), "applicationOpen": site_application_open(site)}
+    return {**deepcopy(site), "countryCode": site_country_code(site), "applicationOpen": site_application_open(site)}
 
 
 def with_site_assignments(training):
@@ -97,7 +100,7 @@ def validate_site_ids(values, published=False):
 
 def validate_site(payload, previous=None):
     if not isinstance(payload, dict) or set(payload) - {
-        "name", "description", "status", "displayOrder", "applicationDeadline", "version"
+        "name", "description", "status", "displayOrder", "applicationDeadline", "countryCode", "version"
     }:
         raise TrainingCatalogError("Les informations du site sont invalides.")
     data = {**(previous or {}), **{key: value for key, value in payload.items() if key != "version"}}
@@ -108,6 +111,10 @@ def validate_site(payload, previous=None):
         data[field] = value.strip()
     if not data["name"]:
         raise TrainingCatalogError("Le nom du site est obligatoire.")
+    country = data.get("countryCode", site_country_code(data))
+    if not isinstance(country, str) or country not in RESIDENCE_LOCATIONS_BY_COUNTRY:
+        raise TrainingCatalogError("Le pays du site doit être le Sénégal ou la Gambie.")
+    data["countryCode"] = country
     if not isinstance(data.get("status", "active"), str) or data.get("status", "active") not in {"active", "archived"}:
         raise TrainingCatalogError("Le statut du site est invalide.")
     data["status"] = data.get("status", "active")

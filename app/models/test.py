@@ -11,6 +11,7 @@ class Question(EmbeddedDocument):
     correctAnswers = ListField(IntField())  # Indices des bonnes réponses pour QCM multiple
     score = IntField(required=True, default=5)
     image = StringField()  # URL ou base64 de l'image
+    translations = DictField(default=dict)
 
 class ConnectionLog(EmbeddedDocument):
     """Log de connexion d'un candidat"""
@@ -31,6 +32,7 @@ class Test(Document):
     passingScore = IntField(required=True, default=70)
     candidatesGroup = StringField()
     description = StringField()
+    translations = DictField(default=dict)
     questions = ListField(EmbeddedDocumentField(Question))
     status = StringField(required=True, choices=['active', 'scheduled', 'completed', 'draft'], default='active')
     campaignYear = IntField(default=lambda: datetime.utcnow().year)
@@ -72,6 +74,7 @@ class Test(Document):
             'passingScore': self.passingScore,
             'candidatesGroup': self.candidatesGroup,
             'description': self.description,
+            **({'translations': self.translations} if self.translations else {}),
             'questions': [
                 {
                     'question': q.question,
@@ -80,7 +83,8 @@ class Test(Document):
                     'correctAnswer': q.correctAnswer,
                     'correctAnswers': q.correctAnswers,
                     'score': q.score,
-                    'image': q.image
+                    'image': q.image,
+                    **({'translations': q.translations} if q.translations else {}),
                 } for q in self.questions
             ] if self.questions else [],
             'status': self.status,

@@ -13,7 +13,7 @@ GENDERS = {
 }
 
 
-def candidate_filter(filters):
+def candidate_filter(filters, *, edition_campaign_ids=None, edition_campaign_windows=None):
     clauses = []
     eligibility = age_eligibility_filter(filters.get("eligibility"))
     if eligibility:
@@ -40,7 +40,23 @@ def candidate_filter(filters):
         else:
             raise ValueError("Statut de candidature invalide")
     campaign = filters.get("campaign")
-    if campaign and campaign != "all":
+    if campaign == "edition":
+        campaign_ids = list(edition_campaign_ids or [])
+        linked = {"candidature_campaign_id": {"$in": campaign_ids or ["__no_current_edition__"]}}
+        windows = [
+            {"created_at": {"$gte": item["start_at"], "$lte": item["end_at"]}}
+            for item in (edition_campaign_windows or [])
+            if item.get("start_at") and item.get("end_at")
+        ]
+        if windows:
+            unlinked = {"$or": [
+                {"candidature_campaign_id": {"$exists": False}},
+                {"candidature_campaign_id": {"$in": [None, ""]}},
+            ]}
+            clauses.append({"$or": [linked, {"$and": [unlinked, {"$or": windows}]}]})
+        else:
+            clauses.append(linked)
+    elif campaign and campaign != "all":
         if campaign == "none":
             # Applications received before campaigns were recorded on each candidature.
             clauses.append({"$or": [{"candidature_campaign_id": {"$exists": False}}, {"candidature_campaign_id": {"$in": [None, ""]}}]})

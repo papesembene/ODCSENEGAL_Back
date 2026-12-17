@@ -13,7 +13,7 @@ from app.routes.candidature_routes import candidature_bp
 from app.services.candidatures.service import CandidatureService
 from app.services.trainings.age_rules import AgeRule
 from app.utils.candidate_eligibility import age_eligibility_filter, rule_bounds, utc_today
-from age_rule_fixtures import CATALOG
+from tests.age_rule_fixtures import CATALOG
 
 
 class CandidateEligibilityTest(unittest.TestCase):

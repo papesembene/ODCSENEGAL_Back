@@ -134,9 +134,13 @@ def get_candidate_test_content(test_id):
             "totalQuestions", "passingScore", "description", "status",
         )}
         content["id"] = str(test.id)
+        from app.services.tests.translations import public_display_translations
+        if test.translations:
+            content["translations"] = public_display_translations(test.translations)
         content["questions"] = [{
             "question": question.question, "type": question.type,
             "options": question.options, "score": question.score, "image": question.image,
+            **({"translations": public_display_translations(question.translations, question=True)} if question.translations else {}),
         } for question in test.questions]
         response = jsonify({"success": True, "data": content})
         response.headers["Cache-Control"] = "no-store"

@@ -11,22 +11,23 @@ from uuid import uuid4
 
 from bson import ObjectId
 from bson.datetime_ms import DatetimeMS
-from pymongo import MongoClient
+from mongoengine import connect, disconnect
 
 from app.repositories.candidature_read_repository import CandidatureReadRepository
 from app.services.candidatures.export_service import export_candidates
 from app.utils.candidate_eligibility import age_eligibility_filter
-from age_rule_fixtures import CATALOG
+from tests.age_rule_fixtures import CATALOG
 
 
 @unittest.skipUnless(os.getenv("TEST_LOCAL_MONGO") == "1", "requires disposable local MongoDB")
 class CandidateEligibilityIntegrationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.client = MongoClient("mongodb://127.0.0.1:27017", serverSelectionTimeoutMS=3000)
-        cls.addClassCleanup(cls.client.close)
-        cls.client.admin.command("ping")
         cls.db_name = "odc_candidate_eligibility_test_" + uuid4().hex
+        port = int(os.getenv("TEST_LOCAL_MONGO_PORT", "27017"))
+        cls.addClassCleanup(disconnect)
+        cls.client = connect(cls.db_name, host=f"mongodb://127.0.0.1:{port}", serverSelectionTimeoutMS=3000)
+        cls.client.admin.command("ping")
         cls.addClassCleanup(cls.client.drop_database, cls.db_name)
         cls.collection = cls.client[cls.db_name]["candidates"]
         cls.collection.create_index("date_of_birth")
@@ -53,11 +54,12 @@ class CandidateEligibilityIntegrationTest(unittest.TestCase):
             "_id": ObjectId(), "first_name": label, "last_name": "Synthetic",
             "email": f"{label}@example.org", "desired_training": "Dev Web", "gender": "female",
             "status": "pending", "created_at": datetime(2026, 11, 17, tzinfo=utc), "date_of_birth": birth,
+            "candidature_campaign_id": "current-edition",
         } for label, birth in births]
         self.rows.append({
             "_id": ObjectId(), "first_name": "missing", "last_name": "Synthetic",
             "email": "missing@example.org", "status": "pending",
-            "created_at": datetime(2026, 11, 17, tzinfo=utc),
+            "created_at": datetime(2026, 11, 17, tzinfo=utc), "candidature_campaign_id": "current-edition",
         })
         self.collection.insert_many(self.rows)
         clock = patch("app.utils.candidate_eligibility.utc_today", return_value=self.today)
@@ -69,6 +71,17 @@ class CandidateEligibilityIntegrationTest(unittest.TestCase):
         source = patch.object(CandidatureReadRepository, "collection", return_value=self.collection)
         source.start()
         self.addCleanup(source.stop)
+        edition_ids = patch("app.repositories.candidature_read_repository.current_edition_campaign_ids",
+                            return_value=["current-edition"])
+        edition_ids.start()
+        self.addCleanup(edition_ids.stop)
+        edition_windows = patch("app.repositories.candidature_read_repository.current_edition_campaign_windows",
+                                return_value=[{"campaign_id": "current-edition",
+                                               "start_at": datetime(2026, 11, 16, tzinfo=utc),
+                                               "end_at": datetime(2026, 11, 18, tzinfo=utc),
+                                               "formation": "all"}])
+        edition_windows.start()
+        self.addCleanup(edition_windows.stop)
         self.repository = CandidatureReadRepository()
 
     def test_filters_partition_legacy_values_before_count_pagination_and_csv_export(self):

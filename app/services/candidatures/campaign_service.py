@@ -4,6 +4,7 @@ from bson import ObjectId
 from mongoengine.errors import ValidationError
 
 from app.models.candidature_campaign import CandidatureCampaign
+from app.services.candidatures.current_edition import current_edition_campaign_ids
 from app.services.trainings.catalog import require_training
 
 
@@ -32,8 +33,11 @@ class CandidatureCampaignService:
         query = {}
         if formation and formation != "all":
             query["formation"] = formation
+        now = datetime.utcnow()
+        edition_ids = set(current_edition_campaign_ids(now))
         return [
-            campaign.to_dict()
+            {**campaign.to_dict(now), "canResumeSelection": campaign.status == "archived"
+             and campaign.start_at <= now and str(campaign.id) in edition_ids}
             for campaign in CandidatureCampaign.objects(**query).order_by(
                 "-start_at",
                 "-created_at",
@@ -150,18 +154,66 @@ class CandidatureCampaignService:
                 f"Erreur de validation: {error}"
             ) from error
 
+    def change_registrations(self, campaign_id, data, admin_email=""):
+        campaign = self._get_document(campaign_id)
+        now = datetime.utcnow()
+        action = data.get("action") if isinstance(data, dict) else None
+        if action not in ("open", "close", "resume_selection"):
+            raise CandidatureCampaignServiceError("Action d’inscription invalide.")
+
+        updates = {"set__registrations_closed": action != "open", "set__updated_at": now,
+                   "set__updated_by": admin_email or campaign.updated_by}
+        if action == "resume_selection":
+            if (campaign.status != "archived" or campaign.start_at > now
+                    or str(campaign.id) not in current_edition_campaign_ids(now)):
+                raise CandidatureCampaignServiceError("Seule une campagne archivée de la promotion en cours peut reprendre sa sélection.", 409)
+            updates["set__status"] = "published"
+        elif campaign.status != "published" or campaign.start_at > now:
+            raise CandidatureCampaignServiceError("La campagne doit être publiée et avoir commencé.", 409)
+
+        end_at = campaign.end_at
+        if action == "open":
+            if data.get("endAt"):
+                end_at = self._parse_date(data["endAt"])
+                updates["set__end_at"] = end_at
+            if end_at <= now:
+                raise CandidatureCampaignServiceError("Choisissez une nouvelle date de fermeture dans le futur.")
+        if action != "close":
+            self._assert_no_overlap({
+                "status": "published", "formation": campaign.formation,
+                "start_at": campaign.start_at, "end_at": end_at,
+            }, exclude_id=campaign.id)
+
+        # Match the schedule we checked. Restore selection and close intake in one write.
+        state = {
+            "status": campaign.status, "formation": campaign.formation,
+            "start_at": campaign.start_at, "end_at": campaign.end_at,
+        }
+        if campaign.registrations_closed:
+            state["registrations_closed"] = True
+        else:
+            state["registrations_closed__ne"] = True  # Also matches older documents without the field.
+        if not campaign.modify(query=state, **updates):
+            raise CandidatureCampaignServiceError("La campagne a changé. Actualisez la liste.", 409)
+        return campaign.to_dict()
+
     def find_current_or_next(self, formation=None):
         now = datetime.utcnow()
         filters = {"status": "published"}
         if formation:
             filters["formation__in"] = ["all", formation]
         query = CandidatureCampaign.objects(**filters)
-        open_campaign = query.filter(
+        scheduled_now = query.filter(
             start_at__lte=now,
             end_at__gte=now,
-        ).order_by(*(["-start_at", "-id"] if formation else ["end_at"])).first()
+        ).order_by(*(["-start_at", "-id"] if formation else ["end_at"]))
+        open_campaign = scheduled_now.filter(registrations_closed__ne=True).first()
         if open_campaign:
             return open_campaign
+
+        closed_early = scheduled_now.first()
+        if closed_early:
+            return closed_early
 
         next_campaign = query.filter(start_at__gt=now).order_by("start_at").first()
         if next_campaign:

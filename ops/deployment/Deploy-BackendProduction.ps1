@@ -1,9 +1,13 @@
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param([switch]$SkipCleanup)
+param(
+    [switch]$SkipCleanup,
+    [string]$SourceDirectory = 'C:\Orange Digital Center\odc-test\backend'
+)
 
 $ErrorActionPreference = 'Stop'
-$source = 'C:\Orange Digital Center\odc-test\backend'
+$source = (Resolve-Path -LiteralPath $SourceDirectory).ProviderPath
+$persistentData = 'C:\Orange Digital Center\odc-test\backend'
 $siteConfig = 'C:\inetpub\wwwroot\web.config'
 $apiConfig = 'C:\inetpub\api\web.config'
 $siteUrl = 'https://orangedigitalcenter.sn/'
@@ -119,7 +123,8 @@ try {
     catch [Threading.AbandonedMutexException] { $deploymentLocked = $true }
     if (-not $deploymentLocked) { throw 'Un autre deploiement ODC est deja en cours.' }
 
-    $gitChanges = @(& git -c "safe.directory=$source" -C $source status --porcelain)
+    $gitDirectory = $source.Replace('\', '/')
+    $gitChanges = @(& git -c "safe.directory=$gitDirectory" -C $source status --porcelain)
     if ($LASTEXITCODE -ne 0) { throw 'Git ne peut pas lire le depot backend.' }
     if ($gitChanges.Count -gt 0) { throw 'Le backend contient des changements non commites. Enregistre-les avant le deploiement.' }
 
@@ -160,9 +165,9 @@ try {
 
     # Uploads remain in canonical shared source paths, never chained through an old release.
     $dataDirectories = @('uploads', 'app\uploads', 'app\static\uploads')
-    if (Test-Path -LiteralPath (Join-Path $source 'flask_session') -PathType Container) { $dataDirectories += 'flask_session' }
+    if (Test-Path -LiteralPath (Join-Path $persistentData 'flask_session') -PathType Container) { $dataDirectories += 'flask_session' }
     foreach ($relative in $dataDirectories) {
-        if (-not (Test-Path -LiteralPath (Join-Path $source $relative) -PathType Container)) {
+        if (-not (Test-Path -LiteralPath (Join-Path $persistentData $relative) -PathType Container)) {
             throw "Donnees persistantes manquantes: $relative"
         }
     }
@@ -206,10 +211,10 @@ try {
     try {
         $excludedDirs = @((Join-Path $source '.git'), (Join-Path $source '.venv'), (Join-Path $source '.venv-load'), (Join-Path $source 'venv'), (Join-Path $source 'env'), (Join-Path $source '__pycache__'), (Join-Path $source 'logs'), (Join-Path $source 'ops-logs'))
         $excludedDirs += @($dataDirectories | ForEach-Object { Join-Path $source $_ })
-        & robocopy $source $release /E /COPY:DAT /R:1 /W:1 /XJ /XD $excludedDirs /XF '.env' '.env.*' '*.pyc' '*.log' '*.log.*' | Out-Null
+        & robocopy $source $release /E /COPY:DAT /R:1 /W:1 /XJ /XD $excludedDirs /XF '.git' '.env' '.env.*' '*.pyc' '*.log' '*.log.*' | Out-Null
         if ($LASTEXITCODE -gt 7) { throw "Copie du backend echouee (robocopy $LASTEXITCODE)." }
         foreach ($relative in $dataDirectories) {
-            Add-ProductionDataJunction (Join-Path $release $relative) (Join-Path $source $relative)
+            Add-ProductionDataJunction (Join-Path $release $relative) (Join-Path $persistentData $relative)
         }
 
         # Install only into the candidate venv; the live Python environment is unchanged.
