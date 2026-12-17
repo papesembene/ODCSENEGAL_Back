@@ -159,7 +159,7 @@ class InterviewAvailabilityService:
         if item is None:
             raise InterviewValidationError("Sélectionnez un validateur de ce référentiel.")
         active = self.referentials._validators(training["code"])
-        add_windows = operation in ("add", "use_period", "add_period")
+        add_windows = operation in ("add", "use_period", "add_period", "replace_period")
         if (add_windows or operation == "ready") and validator_id not in active:
             raise InterviewValidationError("Le compte du validateur doit être actif.")
         windows = item.get("availability", [])
@@ -176,13 +176,36 @@ class InterviewAvailabilityService:
                 period = config.get("availability_period") if operation == "use_period" else normalize_period(data.get("period"), now)
                 if not period:
                     raise InterviewValidationError("Définissez d’abord la période commune des entretiens.")
+                if operation == "replace_period":
+                    period_start = datetime.fromisoformat(period["start_date"])
+                    period_end = datetime.fromisoformat(period["end_date"]).replace(
+                        hour=23, minute=59, second=59, microsecond=999999,
+                    )
+                    booked = InterviewEvaluation.objects(
+                        campaign_id=str(workspace.id), validator_id=validator_id,
+                        scheduled_at__gte=period_start, scheduled_at__lte=period_end,
+                    ).scalar("scheduled_at")
+                    booked_times = list(booked)
+                    requested = set(period_intervals(period, now))
+                    retained = []
+                    for existing in windows:
+                        start, end = availability_bounds(existing)
+                        if (
+                            not period_start <= start <= period_end or end <= now
+                            or existing.get("unavailable") or existing.get("ready_at")
+                            or (start, end) in requested
+                            or any(start <= at < end for at in booked_times)
+                        ):
+                            retained.append(existing)
+                    changes["removed"] = len(windows) - len(retained)
+                    windows = retained
                 intervals = period_intervals(period, now)
                 first = next(intervals, None)
                 if first is None:
                     raise InterviewValidationError("Cette période ne contient plus de plages à venir.")
                 additions = list(new_period_windows(chain([first], intervals), windows, now))
             changes["added"] = len(additions)
-            if not additions:
+            if not additions and not changes.get("removed"):
                 return {**self._state(workspace, validator_id if self_service else None), **changes}
             item["availability"] = sorted([*windows, *additions], key=lambda window: window["start"])
             config["availability_enabled"] = True

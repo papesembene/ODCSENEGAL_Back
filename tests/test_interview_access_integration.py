@@ -600,12 +600,39 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
                              (repeated["added"], repeated["revision"], repeated["validators"][first_id]))
 
             custom = post(mine, {"operation": "add_period", "formation": "dev-data", "revision": repeated["revision"],
-                                 "period": {**period, "weekdays": [0, 4], "ranges": [{"start": "16:00", "end": "18:00"}]}}, second)
-            self.assertEqual([f"{friday}T16:00", f"{monday}T16:00"],
+                                 "period": {**period, "weekday_ranges": [
+                                     {"weekday": 0, "ranges": [{"start": "10:00", "end": "14:00"}]},
+                                     {"weekday": 4, "ranges": [{"start": "08:00", "end": "11:00"}]},
+                                 ]}}, second)
+            self.assertEqual([f"{friday}T08:00", f"{monday}T10:00"],
                              [window["start"] for window in custom["validators"][second_id]])
+            self.assertEqual([f"{friday}T11:00", f"{monday}T14:00"],
+                             [window["end"] for window in custom["validators"][second_id]])
+            workspace = InterviewCampaign.objects(candidature_campaign_id=str(source.id)).get()
+            InterviewEvaluation(
+                campaign_id=str(workspace.id), candidature_id=str(ObjectId()), validator_id=second_id,
+                scheduled_at=datetime.fromisoformat(f"{friday}T08:30"), scheduled_minutes=15,
+            ).save()
+            tuesday = monday + timedelta(days=1)
+            replacement_request = {
+                "operation": "replace_period", "formation": "dev-data", "revision": custom["revision"],
+                "period": {**period, "end_date": tuesday.isoformat(), "weekday_ranges": [
+                    {"weekday": 0, "ranges": [{"start": "11:00", "end": "12:00"}]},
+                    {"weekday": 1, "ranges": [{"start": "08:00", "end": "11:00"}]},
+                ]},
+            }
+            replaced = post(mine, replacement_request, second)
+            self.assertEqual((1, 2), (replaced["removed"], replaced["added"]))
+            self.assertEqual([(f"{friday}T08:00", f"{friday}T11:00", 1),
+                              (f"{monday}T11:00", f"{monday}T12:00", 0),
+                              (f"{tuesday}T08:00", f"{tuesday}T11:00", 0)],
+                             [(window["start"], window["end"], window["booked"])
+                              for window in replaced["validators"][second_id]])
+            retried = post(mine, {**replacement_request, "revision": replaced["revision"]}, second)
+            self.assertEqual((0, 0, replaced["revision"]), (retried["removed"], retried["added"], retried["revision"]))
             saturday_window = next(window for window in windows if window["start"] == f"{saturday}T08:00")
             removed = post(availability, {"operation": "remove", "validator_id": first_id,
-                                          "revision": custom["revision"], "window_id": saturday_window["id"]})
+                                          "revision": replaced["revision"], "window_id": saturday_window["id"]})
             self.assertEqual({first_id, second_id}, set(removed["validators"]))
             self.assertEqual([window for window in windows if window["id"] != saturday_window["id"]],
                              removed["validators"][first_id])
