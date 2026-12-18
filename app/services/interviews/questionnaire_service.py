@@ -1,6 +1,6 @@
 """Persist campaign banks and candidate-specific interview questionnaires."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from uuid import UUID
 
 from bson import ObjectId
@@ -145,14 +145,6 @@ class InterviewQuestionnaireService:
                 raise InterviewConflictError("Ce créneau a été annulé.")
             if write and self.is_archived(campaign):
                 raise InterviewForbiddenError("La campagne est archivée : la fiche est consultable en lecture seule.")
-            if write:
-                scheduled_at = evaluation.scheduled_at or getattr(slot, "start_at", None)
-                if not scheduled_at:
-                    raise InterviewConflictError("Aucune heure de rendez-vous n’est définie pour cette évaluation.")
-                if scheduled_at.tzinfo is not None:
-                    scheduled_at = scheduled_at.astimezone(timezone.utc).replace(tzinfo=None)
-                if scheduled_at > datetime.utcnow():
-                    raise InterviewConflictError("L’évaluation sera accessible à l’heure prévue du rendez-vous.")
         # Platform administrators may complete or correct any evaluation, including in an archived campaign.
         return evaluation, campaign
 
