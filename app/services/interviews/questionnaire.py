@@ -3,6 +3,7 @@
 from decimal import Decimal, ROUND_HALF_UP
 from random import SystemRandom
 from copy import deepcopy
+from collections import defaultdict
 import unicodedata
 
 from app.services.interviews.exceptions import InterviewValidationError
