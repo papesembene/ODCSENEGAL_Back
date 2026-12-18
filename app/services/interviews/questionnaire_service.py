@@ -81,8 +81,6 @@ class InterviewQuestionnaireService:
             errors = [{**error, "index": index - len(prefix) if (index := error["index"]) >= len(prefix) else None}
                       for error in errors]
         coverage_error = self._coverage_error(questions, campaign)
-        if coverage_error and mode == "replace" and not errors:
-            errors.append({"index": None, "message": coverage_error})
         if errors or not save:
             return {"questions": imported, "errors": errors, "coverage_error": coverage_error}
         return self._save_bank(campaign, questions, data.get("revision"))

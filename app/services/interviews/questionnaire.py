@@ -1,6 +1,5 @@
 """Question bank validation, questionnaire generation and scoring."""
 
-from collections import defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 from random import SystemRandom
 from copy import deepcopy
@@ -183,39 +182,40 @@ def validate_bank(rows):
     return questions, errors
 
 
-def _topics(bank, profile, section):
-    topics = defaultdict(list)
+def _active_questions(bank, profile, section):
+    questions = []
     for question in bank:
         if question.get("active", True) and question["section"] == section and question["profile"] == (profile if section == "technique" else "tous"):
-            topics[normalized(question["topic"])].append(question)
-    return list(topics.values())
+            questions.append(question)
+    return questions
 
 
 def question_groups(bank, profile, config=None):
-    """Check that each section offers enough distinct topics for the configured question count."""
+    """Check that each section has enough distinct active questions for the configured count."""
     if not isinstance(profile, str) or profile not in PROFILES:
         raise InterviewValidationError("Sélectionnez le profil informatique du candidat.")
     config = normalize_config(config)
     groups = {}
     for section, item in config.items():
-        topics = _topics(bank, profile, section)
-        if len(topics) < item["count"]:
+        questions = _active_questions(bank, profile, section)
+        if len(questions) < item["count"]:
+            profile_detail = f" et le profil {'avec' if profile == 'avec' else 'sans'} informatique" if section == "technique" else ""
             raise InterviewValidationError(
-                f"La banque doit contenir au moins {item['count']} thématique(s) actives pour la partie "
-                f"{SECTION_LABELS[section]} et le profil {'avec' if profile == 'avec' else 'sans'} informatique."
+                f"La banque doit contenir au moins {item['count']} question(s) active(s) distincte(s) pour la partie "
+                f"{SECTION_LABELS[section]}{profile_detail}."
             )
-        groups[section] = topics
+        groups[section] = questions
     return groups
 
 
 def generate_questions(bank, profile, config=None):
-    """Draw the configured number of topics per section, then one question variant per topic."""
+    """Draw distinct active questions from each configured section."""
     random = SystemRandom()
     config = normalize_config(config)
     selected = []
-    for section, topics in question_groups(bank, profile, config).items():
-        indexes = sorted(random.sample(range(len(topics)), config[section]["count"]))
-        selected.extend(random.choice(topics[index]) for index in indexes)
+    for section, questions in question_groups(bank, profile, config).items():
+        indexes = sorted(random.sample(range(len(questions)), config[section]["count"]))
+        selected.extend(questions[index] for index in indexes)
     return [{**deepcopy(question), "id": str(index)} for index, question in enumerate(selected, start=1)]
 
 
