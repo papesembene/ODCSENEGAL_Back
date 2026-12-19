@@ -888,7 +888,7 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             response = self.client.get(evaluation_path, headers=self.headers)
         self.assertEqual(200, response.status_code, response.json)
         details = response.json["data"]
-        self.assertEqual("sans", details["profile"])
+        self.assertEqual("avec", details["profile"])
         self.assertEqual(draft_answers, details["answers"])
         self.assertTrue(details["review"]["saved_at"])
         marks = details["review"]["questions"]
@@ -901,8 +901,8 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
         submit = {"action": "validate", "revision": 3, "answers": answers}
         validated = self.client.patch(evaluation_path, headers=self.headers, json=submit)
         self.assertEqual(200, validated.status_code, validated.json)
-        # Generated before the 60/20/20 configuration: the questionnaire keeps its 50/30/20 snapshot.
-        self.assertEqual({"technique": 50, "motivation": 15, "social": 10, "global": 75}, validated.json["data"]["scores"])
+        # Replacing the bank regenerated this questionnaire with the current 60/20/20 configuration.
+        self.assertEqual({"technique": 60, "motivation": 10, "social": 10, "global": 80}, validated.json["data"]["scores"])
         self.assertTrue(evaluation.reload().is_locked)
         self.assertEqual(409, self.client.patch(evaluation_path, headers=self.headers, json={**submit, "revision": 4}).status_code)
         self.assertEqual(409, self.client.patch(evaluation_path, headers=self.headers, json={**draft_data, "draft_sequence": 4}).status_code)
