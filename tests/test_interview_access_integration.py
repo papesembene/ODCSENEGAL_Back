@@ -847,7 +847,7 @@ class InterviewAccessIntegrationTest(unittest.TestCase):
             replacement = [{**row, "prompt": "Nouveau " + row["prompt"]} for row in rows]
             response = self.client.put(bank_path, headers=self.headers, json={"questions": replacement, "revision": 6})
             self.assertEqual(200, response.status_code, response.json)
-            self.assertEqual(1, response.json["data"]["questionnaires_reset"])
+            self.assertEqual(3, response.json["data"]["questionnaires_reset"])
 
         regenerated = self.client.post(evaluation_path, headers=self.headers, json={"profile": "avec"})
         self.assertNotEqual(form["questions"], regenerated.json["data"]["questions"])
