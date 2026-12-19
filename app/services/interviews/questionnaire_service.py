@@ -83,7 +83,33 @@ class InterviewQuestionnaireService:
         coverage_error = self._coverage_error(questions, campaign)
         if errors or not save:
             return {"questions": imported, "errors": errors, "coverage_error": coverage_error}
-        return self._save_bank(campaign, questions, data.get("revision"))
+        if mode == "replace":
+            self._ensure_questionnaires_not_started(campaign)
+        result = self._save_bank(campaign, questions, data.get("revision"))
+        if mode == "replace":
+            reset_count = InterviewEvaluation.objects(campaign_id=str(campaign.id)).update(
+                set__questionnaire={}, set__is_complete=False, set__is_locked=False,
+                set__updated_at=datetime.utcnow(),
+            )
+            result["questionnaires_reset"] = reset_count
+        return result
+
+    @staticmethod
+    def _ensure_questionnaires_not_started(campaign):
+        """Avoid losing any answers or evaluation already recorded when replacing a bank."""
+        evaluations = InterviewEvaluation.objects(campaign_id=str(campaign.id)).only("questionnaire")
+        for evaluation in evaluations:
+            questionnaire = evaluation.questionnaire or {}
+            if (
+                questionnaire.get("answers")
+                or questionnaire.get("scores")
+                or questionnaire.get("last_saved_at")
+                or questionnaire.get("finalized_at")
+                or questionnaire.get("status") in {"validated", "absent"}
+            ):
+                raise InterviewConflictError(
+                    "Impossible de remplacer la banque : au moins une évaluation a déjà commencé ou a été enregistrée."
+                )
 
     def edit_bank(self, campaign_id, data):
         campaign = self._campaign(campaign_id)
