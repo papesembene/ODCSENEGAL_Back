@@ -348,7 +348,8 @@ class InterviewQueryService:
                 and not questionnaire.get("scores")
                 and not questionnaire.get("comment")
             ):
-                status = "planned"
+                # Keep an untouched generated form in the pre-interview invitation flow.
+                status = None
             if status in groups:
                 groups[status].add(row["_id"])
             else:

@@ -738,7 +738,7 @@ class ReferentialInterviews:
             and not questionnaire.get("scores")
             and not questionnaire.get("comment")
         ):
-            return "planned"
+            return "convened" if email_status == "sent" else "planned"
         if status:
             return status
         if not validator_id:
