@@ -221,6 +221,17 @@ class InterviewEvaluation(Document):
     }
 
     def to_dict(self):
+        questionnaire = self.questionnaire or {}
+        questionnaire_status = questionnaire.get("status")
+        if (
+            questionnaire_status == "draft"
+            and not questionnaire.get("last_saved_at")
+            and not questionnaire.get("answers")
+            and not questionnaire.get("scores")
+            and not questionnaire.get("comment")
+        ):
+            # Generating a questionnaire for preview does not mean the interview has started.
+            questionnaire_status = "planned"
         return {
             "id": str(self.id),
             "campaign_id": self.campaign_id,
@@ -231,7 +242,7 @@ class InterviewEvaluation(Document):
             "filter_review": self.filter_review or {},
             "validator_review": self.validator_review or {},
             "motivation_review": self.motivation_review or {},
-            "questionnaire_status": self.questionnaire.get("status"),
+            "questionnaire_status": questionnaire_status,
             "questionnaire_scores": self.questionnaire.get("scores"),
             "scheduled_at": self.scheduled_at.isoformat() if self.scheduled_at else None,
             "scheduled_minutes": self.scheduled_minutes,

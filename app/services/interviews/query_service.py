@@ -335,8 +335,20 @@ class InterviewQueryService:
         """Evaluation ids per direct-interview status, over the whole filtered set (not only one page)."""
         groups = {key: set() for key in DIRECT_STATUSES}
         waiting = []
-        for row in query.only("id", "campaign_id", "candidature_id", "questionnaire.status").as_pymongo():
-            status = (row.get("questionnaire") or {}).get("status")
+        for row in query.only(
+            "id", "campaign_id", "candidature_id", "questionnaire.status",
+            "questionnaire.last_saved_at", "questionnaire.answers", "questionnaire.scores", "questionnaire.comment",
+        ).as_pymongo():
+            questionnaire = row.get("questionnaire") or {}
+            status = questionnaire.get("status")
+            if (
+                status == "draft"
+                and not questionnaire.get("last_saved_at")
+                and not questionnaire.get("answers")
+                and not questionnaire.get("scores")
+                and not questionnaire.get("comment")
+            ):
+                status = "planned"
             if status in groups:
                 groups[status].add(row["_id"])
             else:

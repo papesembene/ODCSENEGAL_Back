@@ -729,7 +729,16 @@ class ReferentialInterviews:
 
     @staticmethod
     def _record_status(evaluation, validator_id, email_status):
-        status = evaluation.questionnaire.get("status") if evaluation else None
+        questionnaire = evaluation.questionnaire or {} if evaluation else {}
+        status = questionnaire.get("status")
+        if (
+            status == "draft"
+            and not questionnaire.get("last_saved_at")
+            and not questionnaire.get("answers")
+            and not questionnaire.get("scores")
+            and not questionnaire.get("comment")
+        ):
+            return "planned"
         if status:
             return status
         if not validator_id:
