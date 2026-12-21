@@ -99,6 +99,4 @@ def appointment_state(token, now, *, validate_url):
         return {**context, "status": "scheduled"}
     if requires_presence and now >= availability_bounds(window)[1]:
         return {**context, "status": "completed"}
-    if requires_presence and not window.get("ready_at"):
-        return {**context, "status": "waiting"}
     return {**context, "status": "ready", "meeting_url": validate_url(item["teams_url"])}
