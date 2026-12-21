@@ -81,7 +81,49 @@ class InterviewMeetingLinksTest(unittest.TestCase):
             patch.object(interviews, "EmailJob") as jobs,
             patch.object(service, "_save") as save,
         ):
-            jobs.objects.return_value.first.return_value = object()
+            jobs.objects.return_value.only.return_value.as_pymongo.return_value = [
+                {"payload": {"appointment_link": False}},
+            ]
+            with self.assertRaisesRegex(InterviewConflictError, "convocations"):
+                service._save_personal_links(workspace, 3, {"v1": MEET})
+        save.assert_not_called()
+
+    def test_flexible_appointment_invitation_allows_link_replacement_without_rescheduling(self):
+        service = interviews.ReferentialInterviews()
+        slot_id = str(ObjectId())
+        workspace = SimpleNamespace(id="workspace", distribution={
+            "revision": 3, "links": [], "availability_enabled": True,
+            "validators": {"v1": {"slot_id": slot_id, "teams_url": TEAMS}},
+        })
+        with (
+            patch.object(interviews.assignments, "validator_candidates", return_value=["candidate"]),
+            patch.object(interviews, "EmailJob") as jobs,
+            patch.object(interviews, "InterviewSlot") as slots,
+            patch.object(service, "_save") as save,
+        ):
+            jobs.objects.return_value.only.return_value.as_pymongo.return_value = [
+                {"payload": {"appointment_link": True}},
+            ]
+            service._save_personal_links(workspace, 3, {"v1": MEET})
+
+        saved_config = save.call_args.args[2]
+        self.assertEqual(MEET, saved_config["validators"]["v1"]["teams_url"])
+        slots._get_collection.return_value.bulk_write.assert_called_once()
+
+    def test_flexible_mode_does_not_allow_replacement_when_invitation_contains_direct_link(self):
+        service = interviews.ReferentialInterviews()
+        workspace = SimpleNamespace(id="workspace", distribution={
+            "revision": 3, "links": [], "availability_enabled": True,
+            "validators": {"v1": {"slot_id": str(ObjectId()), "teams_url": TEAMS}},
+        })
+        with (
+            patch.object(interviews.assignments, "validator_candidates", return_value=["candidate"]),
+            patch.object(interviews, "EmailJob") as jobs,
+            patch.object(service, "_save") as save,
+        ):
+            jobs.objects.return_value.only.return_value.as_pymongo.return_value = [
+                {"payload": {"appointment_link": False}},
+            ]
             with self.assertRaisesRegex(InterviewConflictError, "convocations"):
                 service._save_personal_links(workspace, 3, {"v1": MEET})
         save.assert_not_called()

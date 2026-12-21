@@ -338,9 +338,18 @@ class ReferentialInterviews:
             previous = validators.get(user_id)
             if previous and previous.get("teams_url") != url:
                 assigned_ids = assignments.validator_candidates(str(workspace.id), user_id)
-                if assigned_ids and EmailJob.objects(
-                    kind=INVITATION_KIND, batch_key=str(workspace.id), candidate_id__in=assigned_ids, status__ne="cancelled",
-                ).first():
+                invitations = list(EmailJob.objects(
+                    kind=INVITATION_KIND, batch_key=str(workspace.id), candidate_id__in=assigned_ids,
+                    status__ne="cancelled",
+                ).only("payload").as_pymongo()) if assigned_ids else []
+                # In the availability flow, candidate invitations point to their appointment page,
+                # which reads the current validator link. A link-only change can therefore take
+                # effect without changing appointments or sending candidates another invitation.
+                # Keep the guard for legacy invitations that contain the meeting URL directly.
+                appointment_pages = bool(config.get("availability_enabled")) and all(
+                    (job.get("payload") or {}).get("appointment_link") is True for job in invitations
+                )
+                if invitations and not appointment_pages:
                     raise InterviewConflictError("Des convocations utilisent déjà l’ancien lien de ce validateur.")
             item = {**(previous or {"slot_id": str(ObjectId())}), "teams_url": url, "personal_link": True}
             updated_validators[user_id] = item
